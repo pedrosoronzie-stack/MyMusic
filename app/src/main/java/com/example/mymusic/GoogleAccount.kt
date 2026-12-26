@@ -1,0 +1,158 @@
+package com.example.mymusic
+
+import android.app.Activity
+import android.content.Context
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.IntentSenderRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import coil3.compose.AsyncImage
+import com.google.android.gms.auth.api.identity.AuthorizationRequest
+import com.google.android.gms.auth.api.identity.Identity
+import com.google.android.gms.common.api.Scope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import org.json.JSONObject
+
+private val http = OkHttpClient()
+
+private suspend fun get(url: String, token: String) = withContext(Dispatchers.IO) {
+    val request = Request.Builder().url(url).header("Authorization", "Bearer $token").build()
+    http.newCall(request).execute().use {
+        if (!it.isSuccessful) error("Google returned ${it.code}")
+        JSONObject(it.body!!.string())
+    }
+}
+
+private fun JSONObject.items(): List<JSONObject> {
+    val a = optJSONArray("items") ?: return emptyList()
+    return List(a.length()) { a.getJSONObject(it) }
+}
+
+// First 25 playlists, 50 songs each
+private suspend fun youtubePlaylists(token: String): List<UserPlaylist> {
+    val api = "https://www.googleapis.com/youtube/v3"
+    return get("$api/playlists?part=snippet&mine=true&maxResults=25", token).items().map { list ->
+        val id = list.getString("id")
+        val songs = get("$api/playlistItems?part=snippet&maxResults=50&playlistId=$id", token)
+            .items().mapNotNull { item ->
+                val s = item.getJSONObject("snippet")
+                val channel = s.optString("videoOwnerChannelTitle")
+                if (channel.isEmpty()) return@mapNotNull null // deleted or private
+                SongItem(
+                    s.getString("title"),
+                    channel.removeSuffix(" - Topic"),
+                    "https://www.youtube.com/watch?v=" + s.getJSONObject("resourceId").getString("videoId"),
+                    s.optJSONObject("thumbnails")?.optJSONObject("medium")?.optString("url"),
+                    0L
+                )
+            }
+        UserPlaylist("yt_$id", list.getJSONObject("snippet").getString("title"), songs)
+    }
+}
+
+@Composable
+fun AccountDialog(onDismiss: () -> Unit, onImport: (List<UserPlaylist>) -> Unit) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val prefs = remember { context.getSharedPreferences("account", Context.MODE_PRIVATE) }
+    var name by remember { mutableStateOf(prefs.getString("name", null)) }
+    var email by remember { mutableStateOf(prefs.getString("email", "")) }
+    var photo by remember { mutableStateOf(prefs.getString("photo", null)) }
+    var status by remember { mutableStateOf("") }
+    val client = remember { Identity.getAuthorizationClient(context as Activity) }
+
+    fun load(token: String?) {
+        if (token == null) { status = "Sign-in was not completed."; return }
+        status = "Syncing playlists..."
+        scope.launch {
+            status = try {
+                val me = get("https://www.googleapis.com/oauth2/v3/userinfo", token)
+                name = me.optString("name", "Google user")
+                email = me.optString("email")
+                photo = me.optString("picture")
+                prefs.edit().putString("name", name).putString("email", email)
+                    .putString("photo", photo).apply()
+                val lists = youtubePlaylists(token)
+                onImport(lists)
+                "Synced ${lists.size} playlists to your Library."
+            } catch (e: Exception) {
+                "Sync failed: ${e.message}"
+            }
+        }
+    }
+
+    val consent = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartIntentSenderForResult()
+    ) { result ->
+        try {
+            load(client.getAuthorizationResultFromIntent(result.data).accessToken)
+        } catch (e: Exception) {
+            status = "Sign-in failed: ${e.message}"
+        }
+    }
+
+    fun signIn() {
+        val request = AuthorizationRequest.builder().setRequestedScopes(
+            listOf("profile", "email", "https://www.googleapis.com/auth/youtube.readonly").map(::Scope)
+        ).build()
+        client.authorize(request)
+            .addOnSuccessListener { result ->
+                val pending = result.pendingIntent
+                if (result.hasResolution() && pending != null) {
+                    consent.launch(IntentSenderRequest.Builder(pending.intentSender).build())
+                } else load(result.accessToken)
+            }
+            .addOnFailureListener { status = "Sign-in failed: ${it.message}" }
+    }
+
+    val green = Color(0xFF1ED760)
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = Color(0xFF1F1F1F),
+        text = {
+            Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
+                val avatar = Modifier.size(72.dp).clip(CircleShape).background(green)
+                if (photo != null) AsyncImage(model = photo, contentDescription = null, modifier = avatar)
+                else Box(avatar, contentAlignment = Alignment.Center) {
+                    Text("G", color = Color.Black, fontSize = 30.sp, fontWeight = FontWeight.Bold)
+                }
+                Spacer(Modifier.height(12.dp))
+                Text(name ?: "Link your Google account", color = Color.White,
+                    fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                Text(if (name == null) "Bring your YouTube playlists into MyMusic" else email.orEmpty(),
+                    color = Color.Gray, fontSize = 13.sp)
+                Spacer(Modifier.height(16.dp))
+                Button(
+                    onClick = ::signIn,
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = ButtonDefaults.buttonColors(containerColor = green)
+                ) {
+                    Text(if (name == null) "Sign in with Google" else "Sync playlists",
+                        color = Color.Black, fontWeight = FontWeight.Bold)
+                }
+                if (name != null) TextButton(onClick = {
+                    prefs.edit().clear().apply()
+                    name = null; photo = null; status = ""
+                }) { Text("Remove from app", color = Color.White) }
+                if (status.isNotEmpty()) Text(status, color = Color.Gray, fontSize = 12.sp)
+            }
+        },
+        confirmButton = { TextButton(onClick = onDismiss) { Text("Close", color = Color.Gray) } }
+    )
+}

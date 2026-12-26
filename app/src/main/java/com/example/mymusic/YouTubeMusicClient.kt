@@ -12,13 +12,15 @@ data class SongItem(
     val artist: String,
     val url: String,
     val thumbnailUrl: String?,
-    val durationSeconds: Long
+    val durationSeconds: Long,
+    val uploadedAt: Long = 0
 )
 
 object YouTubeMusicClient {
 
     private var isInitialized = false
 
+    @Synchronized
     fun init() {
         if (!isInitialized) {
             NewPipe.init(NewPipeDownloader.getInstance())
@@ -39,9 +41,15 @@ object YouTubeMusicClient {
                     artist = item.uploaderName ?: "Unknown Artist",
                     url = item.url,
                     thumbnailUrl = item.thumbnails.lastOrNull()?.url,
-                    durationSeconds = item.duration
+                    durationSeconds = item.duration,
+                    uploadedAt = item.uploadDate?.offsetDateTime()?.toInstant()?.toEpochMilli() ?: 0
                 )
             }
+    }
+
+    suspend fun suggestions(query: String): List<String> = withContext(Dispatchers.IO) {
+        init()
+        ServiceList.YouTube.suggestionExtractor.suggestionList(query)
     }
 
     suspend fun getAudioStreamUrl(videoUrl: String): String? = withContext(Dispatchers.IO) {
@@ -51,6 +59,7 @@ object YouTubeMusicClient {
 
         // Pick the highest bitrate audio-only stream (m4a / webm / opus)
         val bestAudio = streamExtractor.audioStreams
+            .filter { it.isUrl && it.deliveryMethod == org.schabi.newpipe.extractor.stream.DeliveryMethod.PROGRESSIVE_HTTP }
             .maxByOrNull { it.averageBitrate }
 
         bestAudio?.content

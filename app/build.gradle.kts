@@ -13,8 +13,8 @@ android {
         applicationId = "com.example.mymusic"
         minSdk = 24
         targetSdk = 37
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 2
+        versionName = "1.1"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -52,6 +52,9 @@ dependencies {
     implementation("androidx.media3:media3-exoplayer:$media3Version")
     implementation("androidx.media3:media3-session:$media3Version")
     implementation("androidx.media3:media3-ui-compose-material3:$media3Version")
+
+    // Google account sign-in
+    implementation("com.google.android.gms:play-services-auth:21.3.0")
 
     // Coil 3 for loading album art thumbnails (requires coil-network-okhttp!)
     implementation("io.coil-kt.coil3:coil-compose:3.1.0")

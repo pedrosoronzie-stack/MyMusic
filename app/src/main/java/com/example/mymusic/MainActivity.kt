@@ -1,5 +1,9 @@
 package com.example.mymusic
 
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.media3.common.PlaybackException
+import kotlinx.coroutines.Job
+import androidx.activity.compose.BackHandler
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -119,7 +123,8 @@ enum class SearchFilter(val label: String) {
 data class UserPlaylist(
     val id: String,
     val name: String,
-    val songs: List<SongItem> = emptyList()
+    val songs: List<SongItem> = emptyList(),
+    val cover: String? = null
 )
 
 data class BrowseCategory(
@@ -193,7 +198,10 @@ fun MusicPlayerApp() {
     var searchFilter by remember { mutableStateOf(SearchFilter.ALL) }
 
     // Per-app music volume (independent from phone system volume!)
-    var appVolume by remember { mutableFloatStateOf(1f) }
+    var appVolume by remember { mutableFloatStateOf(settingsPrefs(context).getFloat("volume", 1f)) }
+    LaunchedEffect(appVolume) { settingsPrefs(context).edit().putFloat("volume", appVolume).apply() }
+    var openPlaylistId by remember { mutableStateOf<String?>(null) }
+    LaunchUpdateCheck()
 
     // Audio output device tracking
     var audioDeviceName by remember { mutableStateOf("Phone Speaker") }
@@ -228,7 +236,8 @@ fun MusicPlayerApp() {
     var isSearchSubmitted by remember { mutableStateOf(false) }
     var manualSearchTrigger by remember { mutableIntStateOf(0) }
     var searchResults by remember { mutableStateOf(emptyList<SongItem>()) }
-    var recentSearches by remember { mutableStateOf(emptyList<String>()) }
+    val store = remember { LibraryStore(context.applicationContext) }
+    var recentSearches by remember { mutableStateOf(store.searches()) }
     var isSearching by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
     val searchFocusRequester = remember { FocusRequester() }
@@ -243,21 +252,24 @@ fun MusicPlayerApp() {
     // Queue, Library & Discovery state
     var currentQueue by remember { mutableStateOf(emptyList<SongItem>()) }
     var currentIndex by remember { mutableIntStateOf(-1) }
-    var likedSongs by remember { mutableStateOf(emptyList<SongItem>()) }
-    var downloadedSongs by remember { mutableStateOf(emptyList<SongItem>()) }
-    var recentSongs by remember { mutableStateOf(emptyList<SongItem>()) }
-    var playCounts by remember { mutableStateOf(emptyMap<String, Pair<SongItem, Int>>()) }
-    var playlists by remember {
-        mutableStateOf(
-            listOf(
-                UserPlaylist(id = "fav_mix", name = "Favorites Mix"),
-                UserPlaylist(id = "late_night", name = "Late Night Vibes")
-            )
-        )
-    }
+    var likedSongs by remember { mutableStateOf(store.songs("liked")) }
+    var downloadedSongs by remember { mutableStateOf(store.songs("downloads")) }
+    var recentSongs by remember { mutableStateOf(store.songs("recent")) }
+    var playCounts by remember { mutableStateOf(store.playCounts()) }
+    var playlists by remember { mutableStateOf(store.playlists()) }
+
+    LaunchedEffect(likedSongs) { store.saveSongs("liked", likedSongs) }
+    LaunchedEffect(downloadedSongs) { store.saveSongs("downloads", downloadedSongs) }
+    LaunchedEffect(recentSongs) { store.saveSongs("recent", recentSongs) }
+    LaunchedEffect(playCounts) { store.savePlayCounts(playCounts) }
+    LaunchedEffect(playlists) { store.savePlaylists(playlists) }
+    LaunchedEffect(recentSearches) { store.saveSearches(recentSearches) }
 
     // Dynamic genre-learning state
-    var genreCounts by remember { mutableStateOf(emptyMap<String, Int>()) }
+    var genreCounts by remember { mutableStateOf(
+        playCounts.values.groupBy { detectGenre(it.first) }
+            .mapValues { entry -> entry.value.sumOf { it.second } }
+    ) }
     val topGenre = remember(genreCounts) {
         genreCounts.maxByOrNull { it.value }?.key ?: "trending"
     }
@@ -268,6 +280,8 @@ fun MusicPlayerApp() {
     var homeArtists by remember { mutableStateOf(emptyList<String>()) }
     var homeAlbums by remember { mutableStateOf(emptyList<SongItem>()) }
     var isLoadingHome by remember { mutableStateOf(false) }
+    var homeRefresh by remember { mutableIntStateOf(0) }
+    val homeList = androidx.compose.foundation.lazy.rememberLazyListState()
 
     // Player UI state
     var currentSong by remember { mutableStateOf<SongItem?>(null) }
@@ -288,11 +302,23 @@ fun MusicPlayerApp() {
     var showQueueSheet by remember { mutableStateOf(false) }
     var newPlaylistName by remember { mutableStateOf("") }
 
-    // Spotify-style autocomplete suggestions while typing
-    val searchSuggestions = remember(searchQuery) {
+    // Real YouTube autocomplete suggestions while typing
+    var searchSuggestions by remember { mutableStateOf(emptyList<String>()) }
+    LaunchedEffect(searchQuery) {
         val q = searchQuery.trim()
-        if (q.isEmpty()) emptyList()
-        else listOf(q, "$q slowed", "$q remix", "$q lyrics", "$q sped up").distinct()
+        if (q.isEmpty()) {
+            searchSuggestions = emptyList()
+            return@LaunchedEffect
+        }
+        delay(150L)
+        val online = try {
+            YouTubeMusicClient.suggestions(q)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            emptyList()
+        }
+        searchSuggestions = (listOf(q) + online).distinct().take(5)
     }
 
     // Group unique artists cleanly at the TOP for the Artists filter tab
@@ -304,7 +330,7 @@ fun MusicPlayerApp() {
     }
 
     // Load Home feed based on BOTH topGenre AND selected Home filter chip
-    LaunchedEffect(topGenre, homeFilter) {
+    LaunchedEffect(topGenre, homeFilter, homeRefresh) {
         isLoadingHome = true
         try {
             val (forYouQuery, chartsQuery, albumQuery) = when (homeFilter) {
@@ -330,8 +356,11 @@ fun MusicPlayerApp() {
                 )
             }
 
-            val forYou = YouTubeMusicClient.search(forYouQuery)
-            val charts = YouTubeMusicClient.search(chartsQuery)
+            val isMusic = homeFilter == HomeFilter.ALL || homeFilter == HomeFilter.MUSIC
+            val forYou = (if (isMusic) newMusicForYou(recentSongs, playCounts) else emptyList())
+                .ifEmpty { YouTubeMusicClient.search(forYouQuery) }
+            val charts = (if (isMusic) currentCharts() else emptyList())
+                .ifEmpty { YouTubeMusicClient.search(chartsQuery) }
             val albums = YouTubeMusicClient.search(albumQuery)
 
             homeForYouSongs = forYou.take(10)
@@ -380,100 +409,91 @@ fun MusicPlayerApp() {
         }
     }
 
-    // Instant 0:00 reset + snappy fade respecting independent appVolume
+    val focusManager = LocalFocusManager.current
+    var playJob by remember { mutableStateOf<Job?>(null) }
+    var autoplayJob by remember { mutableStateOf<Job?>(null) }
+
+    fun SongItem.toMediaItem(): MediaItem = MediaItem.Builder()
+        .setMediaId(url)
+        .setUri(url) // PlaybackService turns this into the audio stream
+        .setMediaMetadata(
+            MediaMetadata.Builder()
+                .setTitle(title)
+                .setArtist(artist)
+                .setArtworkUri(thumbnailUrl?.toUri())
+                .build()
+        )
+        .build()
+
+    fun recordPlay(song: SongItem) {
+        recentSongs = (listOf(song) + recentSongs.filterNot { it.url == song.url }).take(20)
+        playCounts = playCounts + (song.url to (song to (playCounts[song.url]?.second ?: 0) + 1))
+        val genre = detectGenre(song)
+        genreCounts = genreCounts + (genre to (genreCounts[genre] ?: 0) + 1)
+    }
+
+    // Spotify-style autoplay: top up the queue when the last track starts
+    fun autoplayIfLast(song: SongItem) {
+        if (!settingsPrefs(context).getBoolean("autoplay", true)) return
+        val controller = mediaController ?: return
+        if (controller.currentMediaItemIndex < controller.mediaItemCount - 1) return
+        if (song.durationSeconds > 600) return // not for podcasts or audiobooks
+        autoplayJob?.cancel()
+        autoplayJob = scope.launch {
+            try {
+                val more = YouTubeMusicClient.search("${song.artist} songs")
+                    .filter { s -> s.durationSeconds in 60L..600L && currentQueue.none { it.url == s.url } }
+                    .take(10)
+                currentQueue = currentQueue + more
+                controller.addMediaItems(more.map { it.toMediaItem() })
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+            }
+        }
+    }
+
     fun playSong(song: SongItem, queue: List<SongItem>) {
         val controller = mediaController
         if (controller == null) {
             errorMessage = "Player service is still starting, try again in a second."
             return
         }
-        scope.launch {
+        focusManager.clearFocus()
+        playJob?.cancel()
+        autoplayJob?.cancel()
+        playJob = scope.launch {
+            if (controller.isPlaying) {
+                PlaybackService.fadeOut()
+                delay(300L)
+            }
+            val index = queue.indexOfFirst { it.url == song.url }.coerceAtLeast(0)
             currentQueue = queue
-            val targetIdx = queue.indexOfFirst { it.url == song.url }.coerceAtLeast(0)
-            currentIndex = targetIdx
+            currentIndex = index
             currentSong = song
-            isLoadingStream = true
             currentPositionMs = 0L
             durationMs = song.durationSeconds * 1000L
             errorMessage = null
+            recordPlay(song)
 
-            recentSongs = (listOf(song) + recentSongs.filterNot { it.url == song.url }).take(20)
-            val prevCount = playCounts[song.url]?.second ?: 0
-            playCounts = playCounts + (song.url to (song to prevCount + 1))
-
-            val detected = detectGenre(song)
-            genreCounts = genreCounts + (detected to ((genreCounts[detected] ?: 0) + 1))
-
-            if (controller.isPlaying) {
-                val startVol = appVolume
-                for (step in 5 downTo 0) {
-                    controller.volume = startVol * (step / 5f)
-                    delay(28L)
-                }
-            }
-
-            try {
-                val streamUrl = YouTubeMusicClient.getAudioStreamUrl(song.url)
-                if (streamUrl != null) {
-                    val mediaItems = queue.mapIndexed { idx, item ->
-                        val metadata = MediaMetadata.Builder()
-                            .setTitle(item.title)
-                            .setArtist(item.artist)
-                            .apply {
-                                item.thumbnailUrl?.let { setArtworkUri(it.toUri()) }
-                            }
-                            .build()
-
-                        MediaItem.Builder()
-                            .setMediaId(item.url)
-                            .setUri(if (idx == targetIdx) streamUrl else item.url)
-                            .setMediaMetadata(metadata)
-                            .build()
-                    }
-
-                    controller.volume = 0f
-                    controller.setMediaItems(mediaItems, targetIdx, 0L)
-                    controller.prepare()
-                    controller.play()
-
-                    for (step in 0..5) {
-                        controller.volume = appVolume * (step / 5f)
-                        delay(28L)
-                    }
-                } else {
-                    controller.volume = appVolume
-                    errorMessage = "Track unavailable or age-restricted on YouTube."
-                }
-            } catch (_: CancellationException) {
-                controller.volume = appVolume
-            } catch (e: Exception) {
-                controller.volume = appVolume
-                errorMessage = "Playback failed: ${e.message}"
-            } finally {
-                isLoadingStream = false
-            }
+            PlaybackService.cancelFadeOut()
+            controller.setMediaItems(queue.map { it.toMediaItem() }, index, 0L)
+            controller.prepare()
+            controller.play()
+            autoplayIfLast(song)
         }
     }
 
     fun playNext() {
-        if (currentQueue.isEmpty()) return
-        val nextIndex = if (isShuffle && currentQueue.size > 1) {
-            currentQueue.indices.filter { it != currentIndex }.random()
-        } else {
-            (currentIndex + 1) % currentQueue.size
-        }
-        playSong(currentQueue[nextIndex], currentQueue)
+        val controller = mediaController ?: return
+        if (controller.hasNextMediaItem()) controller.seekToNextMediaItem()
+        else if (controller.mediaItemCount > 0) controller.seekTo(0, 0L)
     }
 
     fun playPrevious() {
-        val controller = mediaController
-        if (controller != null && controller.currentPosition > 3000L) {
-            controller.seekTo(0L)
-            return
-        }
-        if (currentQueue.isEmpty()) return
-        val prevIndex = if (currentIndex - 1 < 0) currentQueue.lastIndex else currentIndex - 1
-        playSong(currentQueue[prevIndex], currentQueue)
+        val controller = mediaController ?: return
+        if (controller.currentPosition > 3000L || !controller.hasPreviousMediaItem()) controller.seekTo(0L)
+        else controller.seekToPreviousMediaItem()
     }
 
     fun toggleLike(song: SongItem) {
@@ -485,7 +505,11 @@ fun MusicPlayerApp() {
     }
 
     fun addToQueue(song: SongItem) {
-        currentQueue = currentQueue + song
+        val controller = mediaController ?: return
+        // Play it right after the current song
+        val index = (controller.currentMediaItemIndex + 1).coerceAtMost(controller.mediaItemCount)
+        controller.addMediaItem(index, song.toMediaItem())
+        currentQueue = currentQueue.toMutableList().apply { add(index.coerceAtMost(size), song) }
         Toast.makeText(context, "Added to Queue: ${song.title}", Toast.LENGTH_SHORT).show()
     }
 
@@ -498,12 +522,9 @@ fun MusicPlayerApp() {
     }
 
     fun markDownloaded(song: SongItem) {
-        if (downloadedSongs.none { it.url == song.url }) {
-            downloadedSongs = listOf(song) + downloadedSongs
-            Toast.makeText(context, "Added to Downloads: ${song.title}", Toast.LENGTH_SHORT).show()
-        } else {
-            Toast.makeText(context, "Already in Downloads", Toast.LENGTH_SHORT).show()
-        }
+        if (downloadedSongs.none { it.url == song.url }) downloadedSongs = listOf(song) + downloadedSongs
+        Downloads.start(context, song)
+        Toast.makeText(context, "Check Library > Download for progress", Toast.LENGTH_SHORT).show()
     }
 
     DisposableEffect(context) {
@@ -518,36 +539,68 @@ fun MusicPlayerApp() {
             }
 
             override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
-                if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_SEEK ||
-                    reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO
-                ) {
-                    val transitionedUrl = mediaItem?.mediaId ?: return
-                    val match = currentQueue.firstOrNull { it.url == transitionedUrl }
-                    if (match != null && match.url != currentSong?.url) {
-                        playSong(match, currentQueue)
-                    }
+                if (reason != Player.MEDIA_ITEM_TRANSITION_REASON_SEEK &&
+                    reason != Player.MEDIA_ITEM_TRANSITION_REASON_AUTO
+                ) return
+                val song = currentQueue.firstOrNull { it.url == mediaItem?.mediaId } ?: return
+                currentIndex = mediaController?.currentMediaItemIndex ?: 0
+                if (song.url != currentSong?.url) {
+                    currentSong = song
+                    recordPlay(song)
                 }
+                autoplayIfLast(song)
             }
 
             override fun onPlaybackStateChanged(playbackState: Int) {
-                if (playbackState == Player.STATE_ENDED) {
-                    if (isRepeat && currentSong != null) {
-                        mediaController?.seekTo(0L)
-                        mediaController?.play()
-                    } else {
-                        playNext()
-                    }
-                }
+                isLoadingStream = playbackState == Player.STATE_BUFFERING
+                if (playbackState == Player.STATE_READY) errorMessage = null
+            }
+
+            override fun onPlayerError(error: PlaybackException) {
+                isLoadingStream = false
+                errorMessage = "Playback failed: ${error.cause?.message ?: error.message}"
             }
         }
 
         controllerFuture.addListener(
             {
                 val controller = controllerFuture.get()
-                controller.volume = appVolume
                 controller.addListener(listener)
                 isPlaying = controller.isPlaying
                 mediaController = controller
+
+                // Restore the UI if music was already playing
+                val queue = List(controller.mediaItemCount) { i ->
+                    val item = controller.getMediaItemAt(i)
+                    SongItem(
+                        item.mediaMetadata.title?.toString().orEmpty(),
+                        item.mediaMetadata.artist?.toString().orEmpty(),
+                        item.mediaId,
+                        item.mediaMetadata.artworkUri?.toString(),
+                        0L
+                    )
+                }
+                if (queue.isEmpty()) {
+                    // Fresh start: bring back the last song, paused where it was
+                    val saved = store.songs("queue")
+                    val index = saved.indexOfFirst { it.url == store.lastUrl() }
+                    if (index >= 0) {
+                        val position = store.lastPosition()
+                        currentQueue = saved
+                        currentIndex = index
+                        currentSong = saved[index]
+                        currentPositionMs = position
+                        durationMs = saved[index].durationSeconds * 1000L
+                        controller.setMediaItems(saved.map { it.toMediaItem() }, index, position)
+                        controller.prepare()
+                    }
+                } else {
+                    currentQueue = queue
+                    currentIndex = controller.currentMediaItemIndex
+                    currentSong = queue.getOrNull(currentIndex)
+                    isShuffle = controller.shuffleModeEnabled
+                    isRepeat = controller.repeatMode == Player.REPEAT_MODE_ONE
+                }
             },
             ContextCompat.getMainExecutor(context)
         )
@@ -559,6 +612,28 @@ fun MusicPlayerApp() {
         }
     }
 
+    LaunchedEffect(mediaController, isShuffle, isRepeat) {
+        mediaController?.shuffleModeEnabled = isShuffle
+        mediaController?.repeatMode = if (isRepeat) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
+    }
+
+    // Back closes the player, then search, then returns to Home
+    BackHandler(enabled = showFullPlayer || isSearchActive || currentTab != AppTab.HOME) {
+        when {
+            showFullPlayer -> showFullPlayer = false
+            isSearchActive -> { isSearchActive = false; isSearchSubmitted = false; searchQuery = "" }
+            else -> currentTab = AppTab.HOME
+        }
+    }
+
+    LaunchedEffect(currentQueue) {
+        if (currentQueue.isNotEmpty()) store.saveSongs("queue", currentQueue)
+    }
+
+    BackHandler(enabled = openPlaylistId != null && currentTab == AppTab.LIBRARY && !showFullPlayer) {
+        openPlaylistId = null
+    }
+
     LaunchedEffect(isPlaying, currentSong, isLoadingStream) {
         while (true) {
             if (!isLoadingStream) {
@@ -567,6 +642,10 @@ fun MusicPlayerApp() {
                     val d = controller.duration
                     durationMs = if (d > 0) d else (currentSong?.durationSeconds ?: 0L) * 1000L
                 }
+            }
+            val url = currentSong?.url
+            if (url != null && mediaController?.currentMediaItem?.mediaId == url) {
+                store.savePosition(url, currentPositionMs)
             }
             delay(400L)
         }
@@ -582,7 +661,41 @@ fun MusicPlayerApp() {
                 .fillMaxSize()
                 .statusBarsPadding()
         ) {
-            when (currentTab) {
+            val openPlaylist = playlists.firstOrNull { it.id == openPlaylistId }
+            if (openPlaylist != null && currentTab == AppTab.LIBRARY) PlaylistDetail(
+                playlist = openPlaylist,
+                onBack = { openPlaylistId = null },
+                onPlay = { song, queue -> playSong(song, queue) },
+                onShuffle = {
+                    isShuffle = true
+                    playSong(openPlaylist.songs.random(), openPlaylist.songs)
+                },
+                onAddSongs = {
+                    currentTab = AppTab.SEARCH
+                    Toast.makeText(context, "Use a song's ⋮ menu to add it", Toast.LENGTH_LONG).show()
+                },
+                onAdd = { song ->
+                    playlists = playlists.map { if (it.id == openPlaylist.id) it.copy(songs = it.songs + song) else it }
+                },
+                onOptions = { optionsSheetSong = it },
+                onChange = { new -> playlists = playlists.map { if (it.id == new.id) new else it } },
+                onDelete = {
+                    playlists = playlists.filterNot { it.id == openPlaylist.id }
+                    openPlaylistId = null
+                },
+                onDuplicate = {
+                    val copy = openPlaylist.copy(id = "copy_${System.currentTimeMillis()}", name = "${openPlaylist.name} (copy)")
+                    playlists = playlists + copy
+                    openPlaylistId = copy.id
+                },
+                onQueueAll = {
+                    mediaController?.let { c ->
+                        c.addMediaItems(openPlaylist.songs.map { it.toMediaItem() })
+                        currentQueue = currentQueue + openPlaylist.songs
+                        Toast.makeText(context, "Added to Queue", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            ) else when (currentTab) {
                 // ==================== HOME TAB ====================
                 AppTab.HOME -> {
                     Column(modifier = Modifier.padding(horizontal = 16.dp)) {
@@ -599,40 +712,18 @@ fun MusicPlayerApp() {
                                 fontWeight = FontWeight.Bold
                             )
                             IconButton(onClick = { showProfileDialog = true }) {
-                                Icon(
-                                    imageVector = Icons.Filled.AccountCircle,
-                                    contentDescription = "Google Account / Profile",
-                                    tint = Color.White,
-                                    modifier = Modifier.size(30.dp)
-                                )
+                                ProfileAvatar()
                             }
                         }
 
                         Spacer(modifier = Modifier.height(8.dp))
 
-                        // Spotify-style Home Filter Bar: Avatar + All | Music | Podcasts | Audiobooks
+                        // Spotify-style Home Filter Bar: All | Music | Podcasts | Audiobooks
                         LazyRow(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            item {
-                                Box(
-                                    modifier = Modifier
-                                        .size(34.dp)
-                                        .clip(CircleShape)
-                                        .background(Color(0xFFB39DDB))
-                                        .clickable { showProfileDialog = true },
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Text(
-                                        text = "R",
-                                        color = Color.Black,
-                                        fontSize = 15.sp,
-                                        fontWeight = FontWeight.Bold
-                                    )
-                                }
-                            }
                             items(HomeFilter.entries) { filter ->
                                 val selected = homeFilter == filter
                                 Box(
@@ -652,7 +743,7 @@ fun MusicPlayerApp() {
                             }
                         }
 
-                        if (isLoadingHome && homeForYouSongs.isEmpty()) {
+                        if (isLoadingHome) {
                             LinearProgressIndicator(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -662,6 +753,7 @@ fun MusicPlayerApp() {
                         }
 
                         LazyColumn(
+                            state = homeList,
                             modifier = Modifier.fillMaxSize(),
                             verticalArrangement = Arrangement.spacedBy(18.dp),
                             contentPadding = PaddingValues(top = 14.dp, bottom = 140.dp)
@@ -669,7 +761,7 @@ fun MusicPlayerApp() {
                             item {
                                 SectionTitle(
                                     title = when (homeFilter) {
-                                        HomeFilter.ALL -> if (topGenre == "trending") "Discover New Songs" else "Because You Listen to ${topGenre.replaceFirstChar { it.uppercase() }}"
+                                        HomeFilter.ALL -> "New For You"
                                         HomeFilter.MUSIC -> "Trending Music"
                                         HomeFilter.PODCASTS -> "Featured Podcasts"
                                         HomeFilter.AUDIOBOOKS -> "Top Audiobooks"
@@ -742,12 +834,7 @@ fun MusicPlayerApp() {
                                                         .background(CardDark),
                                                     contentAlignment = Alignment.Center
                                                 ) {
-                                                    Icon(
-                                                        imageVector = Icons.Filled.Person,
-                                                        contentDescription = artist,
-                                                        tint = SpotifyGreen,
-                                                        modifier = Modifier.size(32.dp)
-                                                    )
+                                                    ArtistImage(artist)
                                                 }
                                                 Spacer(modifier = Modifier.height(6.dp))
                                                 Text(
@@ -816,12 +903,7 @@ fun MusicPlayerApp() {
                                     fontWeight = FontWeight.Bold
                                 )
                                 IconButton(onClick = { showProfileDialog = true }) {
-                                    Icon(
-                                        imageVector = Icons.Filled.AccountCircle,
-                                        contentDescription = "Profile",
-                                        tint = Color.White,
-                                        modifier = Modifier.size(30.dp)
-                                    )
+                                    ProfileAvatar()
                                 }
                             }
 
@@ -948,6 +1030,7 @@ fun MusicPlayerApp() {
                                         cursorBrush = SolidColor(SpotifyGreen),
                                         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                                         keyboardActions = KeyboardActions(onSearch = {
+                                            focusManager.clearFocus()
                                             val q = searchQuery.trim()
                                             if (q.isNotEmpty()) {
                                                 recentSearches = (listOf(q) + recentSearches.filterNot { it.equals(q, ignoreCase = true) }).take(8)
@@ -1114,6 +1197,7 @@ fun MusicPlayerApp() {
                                             modifier = Modifier
                                                 .fillMaxWidth()
                                                 .clickable {
+                                                    focusManager.clearFocus()
                                                     searchQuery = suggestion
                                                     isSearchSubmitted = true
                                                     manualSearchTrigger++
@@ -1168,12 +1252,7 @@ fun MusicPlayerApp() {
                                                     .background(CardDark),
                                                 contentAlignment = Alignment.Center
                                             ) {
-                                                Icon(
-                                                    imageVector = Icons.Filled.Person,
-                                                    contentDescription = artistName,
-                                                    tint = SpotifyGreen,
-                                                    modifier = Modifier.size(26.dp)
-                                                )
+                                                ArtistImage(artistName)
                                             }
                                             Spacer(modifier = Modifier.width(12.dp))
                                             Column(modifier = Modifier.weight(1f)) {
@@ -1237,12 +1316,7 @@ fun MusicPlayerApp() {
                                     )
                                 }
                                 IconButton(onClick = { showProfileDialog = true }) {
-                                    Icon(
-                                        imageVector = Icons.Filled.AccountCircle,
-                                        contentDescription = "Google Account / Profile",
-                                        tint = Color.White,
-                                        modifier = Modifier.size(30.dp)
-                                    )
+                                    ProfileAvatar()
                                 }
                             }
                         }
@@ -1305,48 +1379,15 @@ fun MusicPlayerApp() {
                                         Row(
                                             modifier = Modifier
                                                 .fillMaxWidth()
-                                                .clip(RoundedCornerShape(10.dp))
-                                                .background(SurfaceDark)
-                                                .clickable {
-                                                    if (playlist.songs.isNotEmpty()) {
-                                                        playSong(playlist.songs.first(), playlist.songs)
-                                                    } else {
-                                                        Toast.makeText(
-                                                            context,
-                                                            "${playlist.name} is empty. Use the 3-dot menu on a song to add tracks!",
-                                                            Toast.LENGTH_SHORT
-                                                        ).show()
-                                                    }
-                                                }
-                                                .padding(14.dp),
+                                                .clickable { openPlaylistId = playlist.id }
+                                                .padding(vertical = 4.dp),
                                             verticalAlignment = Alignment.CenterVertically
                                         ) {
-                                            Box(
-                                                modifier = Modifier
-                                                    .size(50.dp)
-                                                    .clip(RoundedCornerShape(8.dp))
-                                                    .background(CardDark),
-                                                contentAlignment = Alignment.Center
-                                            ) {
-                                                Icon(
-                                                    imageVector = Icons.AutoMirrored.Filled.QueueMusic,
-                                                    contentDescription = null,
-                                                    tint = SpotifyGreen
-                                                )
-                                            }
+                                            PlaylistCover(playlist.songs, 64.dp, playlist.cover)
                                             Spacer(modifier = Modifier.width(12.dp))
-                                            Column(modifier = Modifier.weight(1f)) {
-                                                Text(
-                                                    text = playlist.name,
-                                                    color = Color.White,
-                                                    fontSize = 15.sp,
-                                                    fontWeight = FontWeight.SemiBold
-                                                )
-                                                Text(
-                                                    text = "${playlist.songs.size} songs",
-                                                    color = MutedText,
-                                                    fontSize = 12.sp
-                                                )
+                                            Column {
+                                                Text(playlist.name, color = Color.White, fontWeight = FontWeight.SemiBold)
+                                                Text("Playlist • ${playlist.songs.size} songs", color = MutedText, fontSize = 12.sp)
                                             }
                                         }
                                     }
@@ -1382,30 +1423,11 @@ fun MusicPlayerApp() {
                                 }
                             }
 
-                            LibraryFilter.DOWNLOADS -> {
-                                if (downloadedSongs.isEmpty()) {
-                                    EmptyStateText("Use the 3-dot menu on any song and tap Download to save it here.")
-                                } else {
-                                    LazyColumn(
-                                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                                        contentPadding = PaddingValues(bottom = 140.dp)
-                                    ) {
-                                        items(downloadedSongs) { song ->
-                                            SpotifySongRow(
-                                                song = song,
-                                                isCurrent = currentSong?.url == song.url,
-                                                isLiked = likedSongs.any { it.url == song.url },
-                                                onClick = { playSong(song, downloadedSongs) },
-                                                onToggleLike = { toggleLike(song) },
-                                                onOpenOptions = {
-                                                    showVolumeInOptions = false
-                                                    optionsSheetSong = song
-                                                }
-                                            )
-                                        }
-                                    }
-                                }
-                            }
+                            LibraryFilter.DOWNLOADS -> DownloadList(
+                                downloadedSongs,
+                                onPlay = { playSong(it, downloadedSongs) },
+                                onDelete = { song -> downloadedSongs = downloadedSongs.filterNot { it.url == song.url } }
+                            )
                         }
                     }
                 }
@@ -1507,7 +1529,7 @@ fun MusicPlayerApp() {
                             IconButton(
                                 onClick = {
                                     mediaController?.let {
-                                        if (it.isPlaying) it.pause() else it.play()
+                                        if (it.isPlaying) it.pause() else { it.prepare(); it.play() }
                                     }
                                 },
                                 modifier = Modifier.size(36.dp)
@@ -1583,6 +1605,16 @@ fun MusicPlayerApp() {
                         modifier = Modifier
                             .clip(RoundedCornerShape(8.dp))
                             .clickable {
+                                if (tab == AppTab.HOME) {
+                                    // Back to the top with fresh songs
+                                    homeFilter = HomeFilter.ALL
+                                    homeRefresh++
+                                    scope.launch { homeList.scrollToItem(0) }
+                                }
+                                if (tab == AppTab.LIBRARY) {
+                                    if (openPlaylistId != null) openPlaylistId = null
+                                    else libraryFilter = LibraryFilter.LIKED
+                                }
                                 currentTab = tab
                                 if (tab != AppTab.SEARCH) {
                                     isSearchActive = false
@@ -1789,7 +1821,7 @@ fun MusicPlayerApp() {
                     IconButton(
                         onClick = {
                             mediaController?.let {
-                                if (it.isPlaying) it.pause() else it.play()
+                                if (it.isPlaying) it.pause() else { it.prepare(); it.play() }
                             }
                         },
                         modifier = Modifier
@@ -1953,7 +1985,7 @@ fun MusicPlayerApp() {
                                 value = appVolume,
                                 onValueChange = { newVol ->
                                     appVolume = newVol
-                                    mediaController?.volume = newVol
+                                    // PlaybackService applies the saved volume
                                 },
                                 valueRange = 0f..1f,
                                 colors = SliderDefaults.colors(
@@ -2084,36 +2116,24 @@ fun MusicPlayerApp() {
     }
 
     if (showProfileDialog) {
-        AlertDialog(
-            onDismissRequest = { showProfileDialog = false },
-            containerColor = CardDark,
-            title = { Text("Connect YouTube Account", color = Color.White, fontWeight = FontWeight.Bold) },
-            text = {
-                Text(
-                    "Sign in with Google OAuth (youtube.readonly) to auto-sync your YouTube playlists straight into your Library.",
-                    color = MutedText,
-                    fontSize = 14.sp
-                )
+        ProfileMenu(
+            plays = playCounts,
+            likedCount = likedSongs.size,
+            onClearSearches = { recentSearches = emptyList() },
+            onClearRecent = { recentSongs = emptyList() },
+            onImport = { imported ->
+                playlists = playlists.filterNot { old -> imported.any { it.id == old.id } } +
+                        imported.map { new -> new.copy(cover = playlists.firstOrNull { it.id == new.id }?.cover) }
             },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        showProfileDialog = false
-                        Toast.makeText(
-                            context,
-                            "Google OAuth setup ready for the next step!",
-                            Toast.LENGTH_SHORT
-                        ).show()
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = SpotifyGreen)
-                ) {
-                    Text("Sign in with Google", color = Color.Black, fontWeight = FontWeight.Bold)
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { showProfileDialog = false }) {
-                    Text("Close", color = MutedText)
-                }
+            onDismiss = { showProfileDialog = false },
+            playlists = playlists,
+            recent = recentSongs,
+            onPlay = { playSong(it, recentSongs) },
+            onOpenPlaylist = { id ->
+                currentTab = AppTab.LIBRARY
+                libraryFilter = LibraryFilter.PLAYLISTS
+                openPlaylistId = id
+                showProfileDialog = false
             }
         )
     }

@@ -212,13 +212,13 @@ fun SettingsPage(
                             ToggleTile(Icons.Filled.VisibilityOff, "Private session", "private", Modifier.weight(1f))
                         }
                         Spacer(Modifier.height(16.dp))
-                        Line(Icons.Filled.AccountCircle, "Account", "Google account • Edit profile") { section = "Account" }
+                        Line(Icons.Filled.AccountCircle, "Account", "Account • Edit profile") { section = "Account" }
                         Line(Icons.Filled.VolumeUp, "Playback", "Crossfade • Autoplay • Equalizer") { section = "Playback" }
                         Line(Icons.Filled.Lock, "Privacy", "Search history • Recently played") { section = "Privacy" }
                         Line(Icons.Filled.Info, "About", "Version • Updates") { section = "About" }
                     }
                     "Account" -> {
-                        Line(null, "Google account", "Sign in and sync playlists") { onOpen("account") }
+                        Line(null, "Account", "Sign in and sync playlists") { onOpen("account") }
                         Line(null, "Edit profile", "Name and photo") { onOpen("edit") }
                         Line(null, "Log out", "Removes your Google profile from this app", onLogOut)
                     }
@@ -237,7 +237,7 @@ fun SettingsPage(
                     }
                     else -> {
                         val version = context.packageManager.getPackageInfo(context.packageName, 0).versionName
-                        Line(null, "Version", "MyMusic $version") {}
+                        Line(null, "Version", "FreeFy $version") {}
                         Line(null, "Check for updates", "From GitHub") { onOpen("update") }
                         Toggle("Check for updates on launch", "autoUpdate")
                     }
@@ -272,7 +272,7 @@ fun WelcomeScreen(recheck: Boolean, onImport: (List<UserPlaylist>) -> Unit) {
         ) {
             Spacer(Modifier.weight(1f))
             Icon(Icons.Filled.GraphicEq, null, Modifier.size(72.dp), tint = green)
-            Text("All your songs.\nFree on MyMusic.", Modifier.padding(vertical = 24.dp), color = Color.White,
+            Text("All your songs.\nFree on FreeFy.", Modifier.padding(vertical = 24.dp), color = Color.White,
                 fontSize = 28.sp, lineHeight = 34.sp, fontWeight = FontWeight.ExtraBold, textAlign = TextAlign.Center)
             Spacer(Modifier.weight(1f))
             Button(onClick = { signIn = true }, Modifier.fillMaxWidth().height(52.dp),

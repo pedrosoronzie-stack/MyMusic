@@ -89,8 +89,8 @@ private suspend fun findUpdate(context: Context): Update? = withContext(Dispatch
 private suspend fun install(context: Context, update: Update) {
     val manager = context.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
     val id = manager.enqueue(
-        DownloadManager.Request(Uri.parse(update.apk)).setTitle("MyMusic ${update.tag}")
-            .setDestinationInExternalFilesDir(context, Environment.DIRECTORY_DOWNLOADS, "MyMusic-${update.tag}.apk")
+        DownloadManager.Request(Uri.parse(update.apk)).setTitle("FreeFy ${update.tag}")
+            .setDestinationInExternalFilesDir(context, Environment.DIRECTORY_DOWNLOADS, "FreeFy-${update.tag}.apk")
     )
     while (true) {
         delay(800)
@@ -232,13 +232,13 @@ fun ProfileMenu(
                         }
                     }
                     HorizontalDivider()
-                    DrawerRow(Icons.Filled.Add, "Google account", "account")
+                    DrawerRow(Icons.Filled.Add, "Account", "account")
                     DrawerRow(Icons.Filled.Insights, "Listening stats", "Statistics")
                     DrawerRow(Icons.Filled.History, "Recents", "Recents")
                     DrawerRow(Icons.Filled.Campaign, "Your updates", "update")
                     DrawerRow(Icons.Filled.Settings, "Settings and privacy", "Settings")
                     Spacer(Modifier.weight(1f))
-                    Text("MyMusic version ${version(context)}", Modifier.padding(16.dp), color = Color.Gray)
+                    Text("FreeFy version ${version(context)}", Modifier.padding(16.dp), color = Color.Gray)
                 }
             }
         } else LazyColumn(Modifier.fillMaxSize().background(Color(0xFF121212))) {

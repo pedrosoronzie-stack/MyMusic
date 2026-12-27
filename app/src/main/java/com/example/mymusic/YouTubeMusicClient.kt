@@ -47,10 +47,28 @@ object YouTubeMusicClient {
             }
     }
 
+    /** YouTube Music's song search: single tracks, not compilations. */
+    suspend fun songs(query: String): List<SongItem> = withContext(Dispatchers.IO) {
+        init()
+        val extractor = ServiceList.YouTube.getSearchExtractor(query, listOf("music_songs"), "")
+        extractor.fetchPage()
+        extractor.initialPage.items.filterIsInstance<StreamInfoItem>().map { item ->
+            SongItem(
+                title = item.name,
+                artist = item.uploaderName ?: "Unknown Artist",
+                url = item.url.replace("music.youtube.com", "www.youtube.com"),
+                thumbnailUrl = item.thumbnails.lastOrNull()?.url,
+                durationSeconds = item.duration
+            )
+        }
+    }
+
     suspend fun suggestions(query: String): List<String> = withContext(Dispatchers.IO) {
         init()
         ServiceList.YouTube.suggestionExtractor.suggestionList(query)
     }
+
+    @Volatile var dataSaver = false
 
     suspend fun getAudioStreamUrl(videoUrl: String): String? = withContext(Dispatchers.IO) {
         init()
@@ -60,7 +78,9 @@ object YouTubeMusicClient {
         // Pick the highest bitrate audio-only stream (m4a / webm / opus)
         val bestAudio = streamExtractor.audioStreams
             .filter { it.isUrl && it.deliveryMethod == org.schabi.newpipe.extractor.stream.DeliveryMethod.PROGRESSIVE_HTTP }
-            .maxByOrNull { it.averageBitrate }
+            .let { list ->
+                if (dataSaver) list.filter { it.averageBitrate > 0 }.minByOrNull { it.averageBitrate } ?: list.firstOrNull() else list.maxByOrNull { it.averageBitrate }
+            }
 
         bestAudio?.content
     }

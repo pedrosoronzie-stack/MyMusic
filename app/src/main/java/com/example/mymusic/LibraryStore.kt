@@ -57,6 +57,14 @@ class LibraryStore(context: Context) {
     fun lastUrl() = prefs.getString("lastUrl", null)
     fun lastPosition() = prefs.getLong("lastPosition", 0L)
 
+    fun history(): List<Pair<SongItem, Long>> = array("history").map { toSong(it) to it.getLong("at") }
+    fun addHistory(song: SongItem) = put("history",
+        (array("history") + toJson(song).put("at", System.currentTimeMillis())).takeLast(1000))
+    fun clearHistory() = prefs.edit().remove("history").apply()
+    fun listened(day: Long) = prefs.getLong("sec_$day", 0L)
+    fun addListened(day: Long, seconds: Long) =
+        prefs.edit().putLong("sec_$day", listened(day) + seconds).apply()
+
     fun searches(): List<String> {
         val a = JSONArray(prefs.getString("searches", "[]"))
         return List(a.length()) { a.getString(it) }

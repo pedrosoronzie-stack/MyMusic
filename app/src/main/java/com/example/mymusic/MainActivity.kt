@@ -1,5 +1,13 @@
 package com.example.mymusic
 
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.togetherWith
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.media3.common.PlaybackException
 import kotlinx.coroutines.Job
@@ -194,7 +202,9 @@ fun MusicPlayerApp() {
     var mediaController by remember { mutableStateOf<MediaController?>(null) }
     var currentTab by remember { mutableStateOf(AppTab.HOME) }
     var homeFilter by remember { mutableStateOf(HomeFilter.ALL) }
-    var libraryFilter by remember { mutableStateOf(LibraryFilter.LIKED) }
+    var libraryFilter by remember { mutableStateOf(LibraryFilter.PLAYLISTS) }
+    var showEqualizer by remember { mutableStateOf(false) }
+    if (showEqualizer) EqualizerDialog { showEqualizer = false }
     var searchFilter by remember { mutableStateOf(SearchFilter.ALL) }
 
     // Per-app music volume (independent from phone system volume!)
@@ -280,6 +290,7 @@ fun MusicPlayerApp() {
     var homeArtists by remember { mutableStateOf(emptyList<String>()) }
     var homeAlbums by remember { mutableStateOf(emptyList<SongItem>()) }
     var isLoadingHome by remember { mutableStateOf(false) }
+    var homeGenre by remember { mutableStateOf(settingsPrefs(context).getString("genre", "").orEmpty()) }
     var homeRefresh by remember { mutableIntStateOf(0) }
     val homeList = androidx.compose.foundation.lazy.rememberLazyListState()
 
@@ -330,7 +341,7 @@ fun MusicPlayerApp() {
     }
 
     // Load Home feed based on BOTH topGenre AND selected Home filter chip
-    LaunchedEffect(topGenre, homeFilter, homeRefresh) {
+    LaunchedEffect(topGenre, homeFilter, homeRefresh, homeGenre) {
         isLoadingHome = true
         try {
             val (forYouQuery, chartsQuery, albumQuery) = when (homeFilter) {
@@ -357,11 +368,30 @@ fun MusicPlayerApp() {
             }
 
             val isMusic = homeFilter == HomeFilter.ALL || homeFilter == HomeFilter.MUSIC
-            val forYou = (if (isMusic) newMusicForYou(recentSongs, playCounts) else emptyList())
-                .ifEmpty { YouTubeMusicClient.search(forYouQuery) }
-            val charts = (if (isMusic) currentCharts() else emptyList())
-                .ifEmpty { YouTubeMusicClient.search(chartsQuery) }
-            val albums = YouTubeMusicClient.search(albumQuery)
+            val picked = if (isMusic) homeGenre else "" // empty = adapt to listening
+            val year = java.util.Calendar.getInstance().get(java.util.Calendar.YEAR)
+            val taste = if (isMusic && picked.isEmpty()) tasteQueries(recentSongs, playCounts) else emptyList()
+            // A picked genre never falls back to the general pop lists
+            val forYou = when {
+                picked.isNotEmpty() -> genreMix(picked) { "new $it" }
+                isMusic -> newMusicForYou(recentSongs, playCounts)
+                    .ifEmpty { YouTubeMusicClient.search(forYouQuery) }
+                else -> YouTubeMusicClient.search(forYouQuery)
+            }
+            val shown = forYou.map { it.url }.toSet()
+            val charts = when {
+                picked.isNotEmpty() -> genreMix(picked) { "$it hits" }.filter { it.url !in shown }
+                isMusic -> (if (taste.isEmpty()) currentCharts() else tasteMix(taste))
+                    .ifEmpty { YouTubeMusicClient.search(chartsQuery) }
+                else -> YouTubeMusicClient.search(chartsQuery)
+            }
+            val albums = YouTubeMusicClient.search(
+                when {
+                    picked.isNotEmpty() -> "${pickedGenres(picked).random()} mix $year"
+                    taste.isNotEmpty() -> "${taste.first()} mix"
+                    else -> albumQuery
+                }
+            )
 
             homeForYouSongs = forYou.take(10)
             homeChartsSongs = charts.take(10)
@@ -399,7 +429,7 @@ fun MusicPlayerApp() {
             val results = YouTubeMusicClient.search(finalQuery)
             searchResults = results
             if (isSearchSubmitted && q.length >= 2) {
-                recentSearches = (listOf(q) + recentSearches.filterNot { it.equals(q, ignoreCase = true) }).take(8)
+                if (!settingsPrefs(context).getBoolean("private", false)) recentSearches = (listOf(q) + recentSearches.filterNot { it.equals(q, ignoreCase = true) }).take(8)
             }
         } catch (_: CancellationException) {
         } catch (e: Exception) {
@@ -426,6 +456,8 @@ fun MusicPlayerApp() {
         .build()
 
     fun recordPlay(song: SongItem) {
+        if (settingsPrefs(context).getBoolean("private", false)) return
+        store.addHistory(song)
         recentSongs = (listOf(song) + recentSongs.filterNot { it.url == song.url }).take(20)
         playCounts = playCounts + (song.url to (song to (playCounts[song.url]?.second ?: 0) + 1))
         val genre = detectGenre(song)
@@ -465,7 +497,7 @@ fun MusicPlayerApp() {
         playJob = scope.launch {
             if (controller.isPlaying) {
                 PlaybackService.fadeOut()
-                delay(300L)
+                delay(150L)
             }
             val index = queue.indexOfFirst { it.url == song.url }.coerceAtLeast(0)
             currentQueue = queue
@@ -538,16 +570,14 @@ fun MusicPlayerApp() {
                 isPlaying = playing
             }
 
-            override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
-                if (reason != Player.MEDIA_ITEM_TRANSITION_REASON_SEEK &&
-                    reason != Player.MEDIA_ITEM_TRANSITION_REASON_AUTO
-                ) return
-                val song = currentQueue.firstOrNull { it.url == mediaItem?.mediaId } ?: return
-                currentIndex = mediaController?.currentMediaItemIndex ?: 0
-                if (song.url != currentSong?.url) {
-                    currentSong = song
-                    recordPlay(song)
-                }
+            // Also catches the service switching players during a crossfade
+            override fun onEvents(player: Player, events: Player.Events) {
+                val id = player.currentMediaItem?.mediaId ?: return
+                if (id == currentSong?.url) return
+                val song = currentQueue.firstOrNull { it.url == id } ?: return
+                currentSong = song
+                currentIndex = player.currentMediaItemIndex
+                recordPlay(song)
                 autoplayIfLast(song)
             }
 
@@ -598,7 +628,7 @@ fun MusicPlayerApp() {
                     currentQueue = queue
                     currentIndex = controller.currentMediaItemIndex
                     currentSong = queue.getOrNull(currentIndex)
-                    isShuffle = controller.shuffleModeEnabled
+                    isShuffle = controller.isPlaying && controller.shuffleModeEnabled
                     isRepeat = controller.repeatMode == Player.REPEAT_MODE_ONE
                 }
             },
@@ -661,757 +691,643 @@ fun MusicPlayerApp() {
                 .fillMaxSize()
                 .statusBarsPadding()
         ) {
-            val openPlaylist = playlists.firstOrNull { it.id == openPlaylistId }
-            if (openPlaylist != null && currentTab == AppTab.LIBRARY) PlaylistDetail(
-                playlist = openPlaylist,
-                onBack = { openPlaylistId = null },
-                onPlay = { song, queue -> playSong(song, queue) },
-                onShuffle = {
-                    isShuffle = true
-                    playSong(openPlaylist.songs.random(), openPlaylist.songs)
+            // Every page change fades and slides in. The page leaving keeps its own content.
+            AnimatedContent(
+                targetState = currentTab to openPlaylistId.takeIf { currentTab == AppTab.LIBRARY },
+                transitionSpec = {
+                    (fadeIn(tween(250, delayMillis = 60)) + slideInHorizontally(tween(300)) { it / 12 }) togetherWith
+                            fadeOut(tween(100))
                 },
-                onAddSongs = {
-                    currentTab = AppTab.SEARCH
-                    Toast.makeText(context, "Use a song's ⋮ menu to add it", Toast.LENGTH_LONG).show()
-                },
-                onAdd = { song ->
-                    playlists = playlists.map { if (it.id == openPlaylist.id) it.copy(songs = it.songs + song) else it }
-                },
-                onOptions = { optionsSheetSong = it },
-                onChange = { new -> playlists = playlists.map { if (it.id == new.id) new else it } },
-                onDelete = {
-                    playlists = playlists.filterNot { it.id == openPlaylist.id }
-                    openPlaylistId = null
-                },
-                onDuplicate = {
-                    val copy = openPlaylist.copy(id = "copy_${System.currentTimeMillis()}", name = "${openPlaylist.name} (copy)")
-                    playlists = playlists + copy
-                    openPlaylistId = copy.id
-                },
-                onQueueAll = {
-                    mediaController?.let { c ->
-                        c.addMediaItems(openPlaylist.songs.map { it.toMediaItem() })
-                        currentQueue = currentQueue + openPlaylist.songs
-                        Toast.makeText(context, "Added to Queue", Toast.LENGTH_SHORT).show()
-                    }
-                }
-            ) else when (currentTab) {
-                // ==================== HOME TAB ====================
-                AppTab.HOME -> {
-                    Column(modifier = Modifier.padding(horizontal = 16.dp)) {
-                        Spacer(modifier = Modifier.height(10.dp))
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = "Home",
-                                color = Color.White,
-                                fontSize = 24.sp,
-                                fontWeight = FontWeight.Bold
-                            )
-                            IconButton(onClick = { showProfileDialog = true }) {
-                                ProfileAvatar()
+                modifier = Modifier.fillMaxSize(),
+                label = "page"
+            ) { (shownTab, shownId) ->
+                Column(Modifier.fillMaxSize()) {
+                    val openPlaylist = playlists.firstOrNull { it.id == shownId }
+                    val special = shownId?.takeIf { it.startsWith("_") }
+                    if (special != null && shownTab == AppTab.LIBRARY) {
+                        val list = when (special) {
+                            "_liked" -> likedSongs
+                            "_top" -> playCounts.values.sortedByDescending { it.second }.take(100).map { it.first }
+                            else -> downloadedSongs
+                        }
+                        CollectionScreen(
+                            title = when (special) {
+                                "_liked" -> "Liked Songs"
+                                "_top" -> "My Top 100"
+                                else -> "Downloads"
+                            },
+                            songs = list,
+                            downloads = special == "_downloads",
+                            currentUrl = currentSong?.url,
+                            leftInSongMs = (durationMs - currentPositionMs).coerceAtLeast(0L),
+                            onBack = { openPlaylistId = null },
+                            onPlay = {
+                                isShuffle = false
+                                playSong(it, list)
+                            },
+                            onShuffle = {
+                                isShuffle = true
+                                playSong(list.random(), list)
+                            },
+                            onOptions = { optionsSheetSong = it },
+                            onDelete = { song -> downloadedSongs = downloadedSongs.filterNot { it.url == song.url } }
+                        )
+                    } else if (openPlaylist != null && shownTab == AppTab.LIBRARY) PlaylistDetail(
+                        playlist = openPlaylist,
+                        onBack = { openPlaylistId = null },
+                        onPlay = { song, queue ->
+                            isShuffle = false
+                            playSong(song, queue)
+                        },
+                        onShuffle = {
+                            isShuffle = true
+                            playSong(openPlaylist.songs.random(), openPlaylist.songs)
+                        },
+                        onAddSongs = {
+                            currentTab = AppTab.SEARCH
+                            Toast.makeText(context, "Use a song's ⋮ menu to add it", Toast.LENGTH_LONG).show()
+                        },
+                        onAdd = { song ->
+                            playlists = playlists.map { if (it.id == openPlaylist.id) it.copy(songs = it.songs + song) else it }
+                        },
+                        onOptions = { optionsSheetSong = it },
+                        onChange = { new -> playlists = playlists.map { if (it.id == new.id) new else it } },
+                        onDelete = {
+                            playlists = playlists.filterNot { it.id == openPlaylist.id }
+                            openPlaylistId = null
+                        },
+                        onDuplicate = {
+                            val copy = openPlaylist.copy(id = "copy_${System.currentTimeMillis()}", name = "${openPlaylist.name} (copy)")
+                            playlists = playlists + copy
+                            openPlaylistId = copy.id
+                        },
+                        onQueueAll = {
+                            mediaController?.let { c ->
+                                c.addMediaItems(openPlaylist.songs.map { it.toMediaItem() })
+                                currentQueue = currentQueue + openPlaylist.songs
+                                Toast.makeText(context, "Added to Queue", Toast.LENGTH_SHORT).show()
                             }
                         }
-
-                        Spacer(modifier = Modifier.height(8.dp))
-
-                        // Spotify-style Home Filter Bar: All | Music | Podcasts | Audiobooks
-                        LazyRow(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            items(HomeFilter.entries) { filter ->
-                                val selected = homeFilter == filter
-                                Box(
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(50))
-                                        .background(if (selected) SpotifyGreen else SurfaceDark)
-                                        .clickable { homeFilter = filter }
-                                        .padding(horizontal = 16.dp, vertical = 7.dp)
+                    ) else when (shownTab) {
+                        // ==================== HOME TAB ====================
+                        AppTab.HOME -> {
+                            Column(modifier = Modifier.padding(horizontal = 16.dp)) {
+                                Spacer(modifier = Modifier.height(10.dp))
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     Text(
-                                        text = filter.label,
-                                        color = if (selected) Color.Black else Color.White,
-                                        fontSize = 13.sp,
-                                        fontWeight = FontWeight.Medium
-                                    )
-                                }
-                            }
-                        }
-
-                        if (isLoadingHome) {
-                            LinearProgressIndicator(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(top = 8.dp),
-                                color = SpotifyGreen
-                            )
-                        }
-
-                        LazyColumn(
-                            state = homeList,
-                            modifier = Modifier.fillMaxSize(),
-                            verticalArrangement = Arrangement.spacedBy(18.dp),
-                            contentPadding = PaddingValues(top = 14.dp, bottom = 140.dp)
-                        ) {
-                            item {
-                                SectionTitle(
-                                    title = when (homeFilter) {
-                                        HomeFilter.ALL -> "New For You"
-                                        HomeFilter.MUSIC -> "Trending Music"
-                                        HomeFilter.PODCASTS -> "Featured Podcasts"
-                                        HomeFilter.AUDIOBOOKS -> "Top Audiobooks"
-                                    }
-                                )
-                                Spacer(modifier = Modifier.height(8.dp))
-                                LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                                    items(homeForYouSongs) { song ->
-                                        SquareSongCard(
-                                            song = song,
-                                            onClick = { playSong(song, homeForYouSongs) }
-                                        )
-                                    }
-                                }
-                            }
-
-                            item {
-                                SectionTitle(
-                                    title = when (homeFilter) {
-                                        HomeFilter.PODCASTS -> "Popular Episodes"
-                                        HomeFilter.AUDIOBOOKS -> "Must-Listen Audiobooks"
-                                        else -> "Top Charts & Popular"
-                                    }
-                                )
-                                Spacer(modifier = Modifier.height(8.dp))
-                                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    homeChartsSongs.take(5).forEach { song ->
-                                        SpotifySongRow(
-                                            song = song,
-                                            isCurrent = currentSong?.url == song.url,
-                                            isLiked = likedSongs.any { it.url == song.url },
-                                            onClick = { playSong(song, homeChartsSongs) },
-                                            onToggleLike = { toggleLike(song) },
-                                            onOpenOptions = {
-                                                showVolumeInOptions = false
-                                                optionsSheetSong = song
-                                            }
-                                        )
-                                    }
-                                }
-                            }
-
-                            if (homeArtists.isNotEmpty()) {
-                                item {
-                                    SectionTitle(
-                                        title = if (homeFilter == HomeFilter.PODCASTS) "Top Creators"
-                                        else if (homeFilter == HomeFilter.AUDIOBOOKS) "Authors & Channels"
-                                        else "Popular Artists"
-                                    )
-                                    Spacer(modifier = Modifier.height(8.dp))
-                                    LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                                        items(homeArtists) { artist ->
-                                            Column(
-                                                horizontalAlignment = Alignment.CenterHorizontally,
-                                                modifier = Modifier
-                                                    .width(80.dp)
-                                                    .clickable {
-                                                        searchQuery = artist
-                                                        isSearchActive = true
-                                                        isSearchSubmitted = true
-                                                        searchFilter = SearchFilter.ARTISTS
-                                                        manualSearchTrigger++
-                                                        currentTab = AppTab.SEARCH
-                                                    }
-                                            ) {
-                                                Box(
-                                                    modifier = Modifier
-                                                        .size(68.dp)
-                                                        .clip(CircleShape)
-                                                        .background(CardDark),
-                                                    contentAlignment = Alignment.Center
-                                                ) {
-                                                    ArtistImage(artist)
-                                                }
-                                                Spacer(modifier = Modifier.height(6.dp))
-                                                Text(
-                                                    text = artist,
-                                                    color = Color.White,
-                                                    fontSize = 12.sp,
-                                                    maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis
-                                                )
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-
-                            if (homeAlbums.isNotEmpty()) {
-                                item {
-                                    SectionTitle(title = "Albums & Full Mixes")
-                                    Spacer(modifier = Modifier.height(8.dp))
-                                    LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                                        items(homeAlbums) { album ->
-                                            SquareSongCard(
-                                                song = album,
-                                                onClick = { playSong(album, homeAlbums) }
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-
-                            if (recentSongs.isNotEmpty()) {
-                                item {
-                                    SectionTitle(title = "Recently Played")
-                                    Spacer(modifier = Modifier.height(8.dp))
-                                    LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                                        items(recentSongs) { song ->
-                                            SquareSongCard(
-                                                song = song,
-                                                onClick = { playSong(song, recentSongs) }
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // ==================== SPOTIFY-STYLE 3-STATE SEARCH TAB ====================
-                AppTab.SEARCH -> {
-                    Spacer(modifier = Modifier.height(10.dp))
-
-                    if (!isSearchActive) {
-                        Column(modifier = Modifier.padding(horizontal = 14.dp)) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(bottom = 12.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                Text(
-                                    text = "Search",
-                                    color = Color.White,
-                                    fontSize = 24.sp,
-                                    fontWeight = FontWeight.Bold
-                                )
-                                IconButton(onClick = { showProfileDialog = true }) {
-                                    ProfileAvatar()
-                                }
-                            }
-
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(46.dp)
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .background(Color.White)
-                                    .clickable {
-                                        isSearchActive = true
-                                        isSearchSubmitted = false
-                                    }
-                                    .padding(horizontal = 14.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Filled.Search,
-                                    contentDescription = null,
-                                    tint = Color.Black,
-                                    modifier = Modifier.size(22.dp)
-                                )
-                                Spacer(modifier = Modifier.width(10.dp))
-                                Text(
-                                    text = "What do you want to listen to?",
-                                    color = Color(0xFF535353),
-                                    fontSize = 15.sp,
-                                    fontWeight = FontWeight.Medium
-                                )
-                            }
-
-                            Spacer(modifier = Modifier.height(16.dp))
-
-                            LazyColumn(
-                                verticalArrangement = Arrangement.spacedBy(10.dp),
-                                contentPadding = PaddingValues(bottom = 140.dp)
-                            ) {
-                                item {
-                                    Text(
-                                        text = "Browse all",
+                                        text = "Home",
                                         color = Color.White,
-                                        fontSize = 16.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        modifier = Modifier.padding(bottom = 4.dp)
+                                        fontSize = 24.sp,
+                                        fontWeight = FontWeight.Bold
                                     )
+                                    IconButton(onClick = { showProfileDialog = true }) {
+                                        ProfileAvatar()
+                                    }
                                 }
-                                items(browseCategories.chunked(2)) { rowItems ->
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                                    ) {
-                                        rowItems.forEach { category ->
-                                            Box(
-                                                modifier = Modifier
-                                                    .weight(1f)
-                                                    .height(82.dp)
-                                                    .clip(RoundedCornerShape(8.dp))
-                                                    .background(category.color)
-                                                    .clickable {
-                                                        searchQuery = category.query
-                                                        isSearchActive = true
-                                                        isSearchSubmitted = true
-                                                        manualSearchTrigger++
-                                                    }
-                                                    .padding(12.dp),
-                                                contentAlignment = Alignment.TopStart
-                                            ) {
-                                                Text(
-                                                    text = category.title,
-                                                    color = Color.White,
-                                                    fontSize = 16.sp,
-                                                    fontWeight = FontWeight.Bold
-                                                )
-                                            }
+
+                                Spacer(modifier = Modifier.height(8.dp))
+
+                                // Spotify-style Home Filter Bar: All | Music | Podcasts | Audiobooks
+                                LazyRow(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    items(HomeFilter.entries) { filter ->
+                                        val selected = homeFilter == filter
+                                        Box(
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(50))
+                                                .background(if (selected) SpotifyGreen else SurfaceDark)
+                                                .clickable { homeFilter = filter }
+                                                .padding(horizontal = 16.dp, vertical = 7.dp)
+                                        ) {
+                                            Text(
+                                                text = filter.label,
+                                                color = if (selected) Color.Black else Color.White,
+                                                fontSize = 13.sp,
+                                                fontWeight = FontWeight.Medium
+                                            )
                                         }
                                     }
                                 }
-                            }
-                        }
-                    } else {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            IconButton(onClick = {
-                                searchQuery = ""
-                                isSearchActive = false
-                                isSearchSubmitted = false
-                            }) {
-                                Icon(
-                                    imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                                    contentDescription = "Back",
-                                    tint = Color.White
-                                )
-                            }
 
-                            Row(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .height(42.dp)
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .background(SurfaceDark)
-                                    .padding(horizontal = 12.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Box(modifier = Modifier.weight(1f)) {
-                                    if (searchQuery.isEmpty()) {
-                                        Text(
-                                            text = "What do you want to listen to?",
-                                            color = Color(0xFF9E9E9E),
-                                            fontSize = 15.sp
-                                        )
-                                    }
-                                    BasicTextField(
-                                        value = searchQuery,
-                                        onValueChange = {
-                                            searchQuery = it
-                                            isSearchSubmitted = false
-                                        },
-                                        singleLine = true,
-                                        textStyle = TextStyle(color = Color.White, fontSize = 15.sp),
-                                        cursorBrush = SolidColor(SpotifyGreen),
-                                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                                        keyboardActions = KeyboardActions(onSearch = {
-                                            focusManager.clearFocus()
-                                            val q = searchQuery.trim()
-                                            if (q.isNotEmpty()) {
-                                                recentSearches = (listOf(q) + recentSearches.filterNot { it.equals(q, ignoreCase = true) }).take(8)
-                                                isSearchSubmitted = true
-                                                manualSearchTrigger++
-                                            }
-                                        }),
+                                if (isLoadingHome) {
+                                    LinearProgressIndicator(
                                         modifier = Modifier
                                             .fillMaxWidth()
-                                            .focusRequester(searchFocusRequester)
+                                            .padding(top = 8.dp),
+                                        color = SpotifyGreen
                                     )
                                 }
-                                if (searchQuery.isNotEmpty()) {
-                                    Icon(
-                                        imageVector = Icons.Filled.Cancel,
-                                        contentDescription = "Clear",
-                                        tint = Color(0xFFB3B3B3),
-                                        modifier = Modifier
-                                            .size(20.dp)
-                                            .clickable {
-                                                searchQuery = ""
-                                                isSearchSubmitted = false
+
+                                LazyColumn(
+                                    state = homeList,
+                                    modifier = Modifier.fillMaxSize(),
+                                    verticalArrangement = Arrangement.spacedBy(18.dp),
+                                    contentPadding = PaddingValues(top = 14.dp, bottom = 140.dp)
+                                ) {
+                                    if (homeFilter == HomeFilter.ALL || homeFilter == HomeFilter.MUSIC) item {
+                                        GenrePicker(homeGenre) { genre ->
+                                            homeGenre = genre
+                                            settingsPrefs(context).edit().putString("genre", genre).apply()
+                                        }
+                                    }
+                                    item {
+                                        SectionTitle(
+                                            title = when (homeFilter) {
+                                                HomeFilter.ALL -> genreTitle(homeGenre)?.let { "New $it" } ?: "New For You"
+                                                HomeFilter.MUSIC -> "Trending Music"
+                                                HomeFilter.PODCASTS -> "Featured Podcasts"
+                                                HomeFilter.AUDIOBOOKS -> "Top Audiobooks"
                                             }
-                                    )
+                                        )
+                                        Spacer(modifier = Modifier.height(8.dp))
+                                        LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                            items(homeForYouSongs) { song ->
+                                                SquareSongCard(
+                                                    song = song,
+                                                    onClick = { playSong(song, homeForYouSongs) }
+                                                )
+                                            }
+                                        }
+                                    }
+
+                                    item {
+                                        SectionTitle(
+                                            title = when (homeFilter) {
+                                                HomeFilter.PODCASTS -> "Popular Episodes"
+                                                HomeFilter.AUDIOBOOKS -> "Must-Listen Audiobooks"
+                                                else -> genreTitle(homeGenre)?.let { "Top $it" } ?: if (playCounts.isEmpty()) "Top Charts & Popular" else "Based On Your Listening"
+                                            }
+                                        )
+                                        Spacer(modifier = Modifier.height(8.dp))
+                                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                            homeChartsSongs.take(5).forEach { song ->
+                                                SpotifySongRow(
+                                                    song = song,
+                                                    isCurrent = currentSong?.url == song.url,
+                                                    isLiked = likedSongs.any { it.url == song.url },
+                                                    onClick = { playSong(song, homeChartsSongs) },
+                                                    onToggleLike = { toggleLike(song) },
+                                                    onOpenOptions = {
+                                                        showVolumeInOptions = false
+                                                        optionsSheetSong = song
+                                                    }
+                                                )
+                                            }
+                                        }
+                                    }
+
+                                    if (homeArtists.isNotEmpty()) {
+                                        item {
+                                            SectionTitle(
+                                                title = if (homeFilter == HomeFilter.PODCASTS) "Top Creators"
+                                                else if (homeFilter == HomeFilter.AUDIOBOOKS) "Authors & Channels"
+                                                else "Popular Artists"
+                                            )
+                                            Spacer(modifier = Modifier.height(8.dp))
+                                            LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                                items(homeArtists) { artist ->
+                                                    Column(
+                                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                                        modifier = Modifier
+                                                            .width(80.dp)
+                                                            .clickable {
+                                                                searchQuery = artist
+                                                                isSearchActive = true
+                                                                isSearchSubmitted = true
+                                                                searchFilter = SearchFilter.ARTISTS
+                                                                manualSearchTrigger++
+                                                                currentTab = AppTab.SEARCH
+                                                            }
+                                                    ) {
+                                                        Box(
+                                                            modifier = Modifier
+                                                                .size(68.dp)
+                                                                .clip(CircleShape)
+                                                                .background(CardDark),
+                                                            contentAlignment = Alignment.Center
+                                                        ) {
+                                                            ArtistImage(artist)
+                                                        }
+                                                        Spacer(modifier = Modifier.height(6.dp))
+                                                        Text(
+                                                            text = artist,
+                                                            color = Color.White,
+                                                            fontSize = 12.sp,
+                                                            maxLines = 1,
+                                                            overflow = TextOverflow.Ellipsis
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    if (homeAlbums.isNotEmpty()) {
+                                        item {
+                                            SectionTitle(title = "Albums & Full Mixes")
+                                            Spacer(modifier = Modifier.height(8.dp))
+                                            LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                                items(homeAlbums) { album ->
+                                                    SquareSongCard(
+                                                        song = album,
+                                                        onClick = { playSong(album, homeAlbums) }
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    if (recentSongs.isNotEmpty()) {
+                                        item {
+                                            SectionTitle(title = "Recently Played")
+                                            Spacer(modifier = Modifier.height(8.dp))
+                                            LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                                items(recentSongs) { song ->
+                                                    SquareSongCard(
+                                                        song = song,
+                                                        onClick = { playSong(song, recentSongs) }
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
-                            Spacer(modifier = Modifier.width(8.dp))
                         }
 
-                        if (searchQuery.isNotEmpty()) {
-                            LazyRow(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(top = 10.dp, bottom = 4.dp),
-                                contentPadding = PaddingValues(horizontal = 14.dp),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                items(SearchFilter.entries) { filter ->
-                                    val selected = searchFilter == filter
-                                    Box(
+                        // ==================== SPOTIFY-STYLE 3-STATE SEARCH TAB ====================
+                        AppTab.SEARCH -> {
+                            Spacer(modifier = Modifier.height(10.dp))
+
+                            if (!isSearchActive) {
+                                Column(modifier = Modifier.padding(horizontal = 14.dp)) {
+                                    Row(
                                         modifier = Modifier
-                                            .clip(RoundedCornerShape(50))
-                                            .background(if (selected) SpotifyGreen else SurfaceDark)
-                                            .clickable {
-                                                searchFilter = filter
-                                                isSearchSubmitted = true
-                                                manualSearchTrigger++
-                                            }
-                                            .padding(horizontal = 16.dp, vertical = 7.dp)
+                                            .fillMaxWidth()
+                                            .padding(bottom = 12.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween
                                     ) {
                                         Text(
-                                            text = filter.label,
-                                            color = if (selected) Color.Black else Color.White,
-                                            fontSize = 13.sp,
+                                            text = "Search",
+                                            color = Color.White,
+                                            fontSize = 24.sp,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                        IconButton(onClick = { showProfileDialog = true }) {
+                                            ProfileAvatar()
+                                        }
+                                    }
+
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(46.dp)
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .background(Color.White)
+                                            .clickable {
+                                                isSearchActive = true
+                                                isSearchSubmitted = false
+                                            }
+                                            .padding(horizontal = 14.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Filled.Search,
+                                            contentDescription = null,
+                                            tint = Color.Black,
+                                            modifier = Modifier.size(22.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(10.dp))
+                                        Text(
+                                            text = "What do you want to listen to?",
+                                            color = Color(0xFF535353),
+                                            fontSize = 15.sp,
                                             fontWeight = FontWeight.Medium
                                         )
                                     }
+
+                                    Spacer(modifier = Modifier.height(16.dp))
+
+                                    BrowseScreen(
+                                        plays = playCounts,
+                                        onSearch = { query ->
+                                            searchQuery = query
+                                            isSearchActive = true
+                                            isSearchSubmitted = true
+                                            manualSearchTrigger++
+                                        },
+                                        onPlay = { song, queue -> playSong(song, queue) },
+                                        onOpenTop = {
+                                            currentTab = AppTab.LIBRARY
+                                            openPlaylistId = "_top"
+                                        }
+                                    )
                                 }
-                            }
-                        }
-
-                        if (isSearching) {
-                            LinearProgressIndicator(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 16.dp, vertical = 4.dp),
-                                color = SpotifyGreen
-                            )
-                        }
-
-                        errorMessage?.let {
-                            Text(
-                                text = it,
-                                color = Color(0xFFFF6B6B),
-                                fontSize = 13.sp,
-                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
-                            )
-                        }
-
-                        LazyColumn(
-                            modifier = Modifier
-                                .weight(1f)
-                                .fillMaxWidth(),
-                            contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = 8.dp, bottom = 140.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            if (searchQuery.isBlank()) {
-                                if (recentSearches.isNotEmpty()) {
-                                    item {
-                                        Text(
-                                            text = "Recents",
-                                            color = Color.White,
-                                            fontSize = 17.sp,
-                                            fontWeight = FontWeight.Bold,
-                                            modifier = Modifier.padding(vertical = 4.dp)
+                            } else {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    IconButton(onClick = {
+                                        searchQuery = ""
+                                        isSearchActive = false
+                                        isSearchSubmitted = false
+                                    }) {
+                                        Icon(
+                                            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                                            contentDescription = "Back",
+                                            tint = Color.White
                                         )
                                     }
-                                    items(recentSearches) { recent ->
-                                        Row(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .clickable {
-                                                    searchQuery = recent
-                                                    isSearchSubmitted = true
-                                                    manualSearchTrigger++
-                                                }
-                                                .padding(vertical = 10.dp, horizontal = 4.dp),
-                                            verticalAlignment = Alignment.CenterVertically
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.Filled.History,
-                                                contentDescription = null,
-                                                tint = MutedText,
-                                                modifier = Modifier.size(20.dp)
-                                            )
-                                            Spacer(modifier = Modifier.width(12.dp))
-                                            Text(
-                                                text = recent,
-                                                color = Color.White,
-                                                fontSize = 15.sp,
-                                                modifier = Modifier.weight(1f)
-                                            )
-                                            Icon(
-                                                imageVector = Icons.Filled.Close,
-                                                contentDescription = "Remove",
-                                                tint = MutedText,
+
+                                    Row(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .height(42.dp)
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .background(SurfaceDark)
+                                            .padding(horizontal = 12.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Box(modifier = Modifier.weight(1f)) {
+                                            if (searchQuery.isEmpty()) {
+                                                Text(
+                                                    text = "What do you want to listen to?",
+                                                    color = Color(0xFF9E9E9E),
+                                                    fontSize = 15.sp
+                                                )
+                                            }
+                                            BasicTextField(
+                                                value = searchQuery,
+                                                onValueChange = {
+                                                    searchQuery = it
+                                                    isSearchSubmitted = false
+                                                },
+                                                singleLine = true,
+                                                textStyle = TextStyle(color = Color.White, fontSize = 15.sp),
+                                                cursorBrush = SolidColor(SpotifyGreen),
+                                                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                                                keyboardActions = KeyboardActions(onSearch = {
+                                                    focusManager.clearFocus()
+                                                    val q = searchQuery.trim()
+                                                    if (q.isNotEmpty()) {
+                                                        if (!settingsPrefs(context).getBoolean("private", false)) recentSearches = (listOf(q) + recentSearches.filterNot { it.equals(q, ignoreCase = true) }).take(8)
+                                                        isSearchSubmitted = true
+                                                        manualSearchTrigger++
+                                                    }
+                                                }),
                                                 modifier = Modifier
-                                                    .size(18.dp)
+                                                    .fillMaxWidth()
+                                                    .focusRequester(searchFocusRequester)
+                                            )
+                                        }
+                                        if (searchQuery.isNotEmpty()) {
+                                            Icon(
+                                                imageVector = Icons.Filled.Cancel,
+                                                contentDescription = "Clear",
+                                                tint = Color(0xFFB3B3B3),
+                                                modifier = Modifier
+                                                    .size(20.dp)
                                                     .clickable {
-                                                        recentSearches = recentSearches.filterNot { it == recent }
+                                                        searchQuery = ""
+                                                        isSearchSubmitted = false
                                                     }
                                             )
                                         }
                                     }
-                                    item {
-                                        Box(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .padding(top = 12.dp),
-                                            contentAlignment = Alignment.Center
-                                        ) {
-                                            OutlinedButton(
-                                                onClick = { recentSearches = emptyList() },
-                                                shape = RoundedCornerShape(50)
-                                            ) {
-                                                Text("Clear recent searches", color = Color.White, fontSize = 13.sp)
-                                            }
-                                        }
-                                    }
-                                } else {
-                                    item {
-                                        Text(
-                                            text = "No recent searches yet.",
-                                            color = MutedText,
-                                            fontSize = 14.sp,
-                                            modifier = Modifier.padding(top = 24.dp)
-                                        )
-                                    }
-                                }
-                            } else {
-                                if (!isSearchSubmitted) {
-                                    items(searchSuggestions) { suggestion ->
-                                        Row(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .clickable {
-                                                    focusManager.clearFocus()
-                                                    searchQuery = suggestion
-                                                    isSearchSubmitted = true
-                                                    manualSearchTrigger++
-                                                }
-                                                .padding(vertical = 9.dp, horizontal = 4.dp),
-                                            verticalAlignment = Alignment.CenterVertically
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.Filled.Search,
-                                                contentDescription = null,
-                                                tint = MutedText,
-                                                modifier = Modifier.size(20.dp)
-                                            )
-                                            Spacer(modifier = Modifier.width(14.dp))
-                                            Text(
-                                                text = suggestion,
-                                                color = Color.White,
-                                                fontSize = 15.sp,
-                                                modifier = Modifier.weight(1f),
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis
-                                            )
-                                            Icon(
-                                                imageVector = Icons.Filled.NorthWest,
-                                                contentDescription = "Fill",
-                                                tint = MutedText,
-                                                modifier = Modifier.size(18.dp)
-                                            )
-                                        }
-                                    }
+                                    Spacer(modifier = Modifier.width(8.dp))
                                 }
 
-                                if (searchFilter == SearchFilter.ARTISTS && groupedArtists.isNotEmpty()) {
-                                    items(groupedArtists) { artistName ->
-                                        Row(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .clip(RoundedCornerShape(8.dp))
-                                                .clickable {
-                                                    searchQuery = artistName
-                                                    searchFilter = SearchFilter.SONGS
-                                                    isSearchSubmitted = true
-                                                    manualSearchTrigger++
-                                                }
-                                                .padding(vertical = 8.dp, horizontal = 4.dp),
-                                            verticalAlignment = Alignment.CenterVertically
-                                        ) {
+                                if (searchQuery.isNotEmpty()) {
+                                    LazyRow(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(top = 10.dp, bottom = 4.dp),
+                                        contentPadding = PaddingValues(horizontal = 14.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        items(SearchFilter.entries) { filter ->
+                                            val selected = searchFilter == filter
                                             Box(
                                                 modifier = Modifier
-                                                    .size(50.dp)
-                                                    .clip(CircleShape)
-                                                    .background(CardDark),
-                                                contentAlignment = Alignment.Center
+                                                    .clip(RoundedCornerShape(50))
+                                                    .background(if (selected) SpotifyGreen else SurfaceDark)
+                                                    .clickable {
+                                                        searchFilter = filter
+                                                        isSearchSubmitted = true
+                                                        manualSearchTrigger++
+                                                    }
+                                                    .padding(horizontal = 16.dp, vertical = 7.dp)
                                             ) {
-                                                ArtistImage(artistName)
-                                            }
-                                            Spacer(modifier = Modifier.width(12.dp))
-                                            Column(modifier = Modifier.weight(1f)) {
                                                 Text(
-                                                    text = artistName,
-                                                    color = Color.White,
-                                                    fontSize = 16.sp,
-                                                    fontWeight = FontWeight.SemiBold,
-                                                    maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis
-                                                )
-                                                Text(
-                                                    text = "Artist",
-                                                    color = MutedText,
-                                                    fontSize = 12.sp
+                                                    text = filter.label,
+                                                    color = if (selected) Color.Black else Color.White,
+                                                    fontSize = 13.sp,
+                                                    fontWeight = FontWeight.Medium
                                                 )
                                             }
                                         }
                                     }
                                 }
 
-                                items(searchResults) { song ->
-                                    SpotifySongRow(
-                                        song = song,
-                                        isCurrent = currentSong?.url == song.url,
-                                        isLiked = likedSongs.any { it.url == song.url },
-                                        onClick = { playSong(song, searchResults) },
-                                        onToggleLike = { toggleLike(song) },
-                                        onOpenOptions = {
-                                            showVolumeInOptions = false
-                                            optionsSheetSong = song
-                                        }
+                                if (isSearching) {
+                                    LinearProgressIndicator(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 16.dp, vertical = 4.dp),
+                                        color = SpotifyGreen
                                     )
                                 }
-                            }
-                        }
-                    }
-                }
 
-                // ==================== LIBRARY TAB ====================
-                AppTab.LIBRARY -> {
-                    Column(modifier = Modifier.padding(horizontal = 16.dp)) {
-                        Spacer(modifier = Modifier.height(10.dp))
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = "Library",
-                                color = Color.White,
-                                fontSize = 24.sp,
-                                fontWeight = FontWeight.Bold
-                            )
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                IconButton(onClick = { showCreatePlaylistDialog = true }) {
-                                    Icon(
-                                        imageVector = Icons.Filled.Add,
-                                        contentDescription = "Create Playlist",
-                                        tint = Color.White
+                                errorMessage?.let {
+                                    Text(
+                                        text = it,
+                                        color = Color(0xFFFF6B6B),
+                                        fontSize = 13.sp,
+                                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
                                     )
                                 }
-                                IconButton(onClick = { showProfileDialog = true }) {
-                                    ProfileAvatar()
-                                }
-                            }
-                        }
 
-                        Spacer(modifier = Modifier.height(8.dp))
-
-                        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            items(LibraryFilter.entries) { filter ->
-                                val selected = libraryFilter == filter
-                                FilterChip(
-                                    selected = selected,
-                                    onClick = { libraryFilter = filter },
-                                    label = { Text(filter.label) },
-                                    colors = FilterChipDefaults.filterChipColors(
-                                        selectedContainerColor = SpotifyGreen,
-                                        selectedLabelColor = Color.Black,
-                                        containerColor = CardDark,
-                                        labelColor = Color.White
-                                    ),
-                                    border = null,
-                                    shape = RoundedCornerShape(50)
-                                )
-                            }
-                        }
-
-                        Spacer(modifier = Modifier.height(12.dp))
-
-                        when (libraryFilter) {
-                            LibraryFilter.LIKED -> {
-                                if (likedSongs.isEmpty()) {
-                                    EmptyStateText("Tap the + icon on any song to save it to Liked Songs.")
-                                } else {
-                                    LazyColumn(
-                                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                                        contentPadding = PaddingValues(bottom = 140.dp)
-                                    ) {
-                                        items(likedSongs) { song ->
-                                            SpotifySongRow(
-                                                song = song,
-                                                isCurrent = currentSong?.url == song.url,
-                                                isLiked = true,
-                                                onClick = { playSong(song, likedSongs) },
-                                                onToggleLike = { toggleLike(song) },
-                                                onOpenOptions = {
-                                                    showVolumeInOptions = false
-                                                    optionsSheetSong = song
-                                                }
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-
-                            LibraryFilter.PLAYLISTS -> {
                                 LazyColumn(
-                                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                                    contentPadding = PaddingValues(bottom = 140.dp)
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .fillMaxWidth(),
+                                    contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = 8.dp, bottom = 140.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
                                 ) {
-                                    items(playlists) { playlist ->
-                                        Row(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .clickable { openPlaylistId = playlist.id }
-                                                .padding(vertical = 4.dp),
-                                            verticalAlignment = Alignment.CenterVertically
-                                        ) {
-                                            PlaylistCover(playlist.songs, 64.dp, playlist.cover)
-                                            Spacer(modifier = Modifier.width(12.dp))
-                                            Column {
-                                                Text(playlist.name, color = Color.White, fontWeight = FontWeight.SemiBold)
-                                                Text("Playlist • ${playlist.songs.size} songs", color = MutedText, fontSize = 12.sp)
+                                    if (searchQuery.isBlank()) {
+                                        if (recentSearches.isNotEmpty()) {
+                                            item {
+                                                Text(
+                                                    text = "Recents",
+                                                    color = Color.White,
+                                                    fontSize = 17.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                    modifier = Modifier.padding(vertical = 4.dp)
+                                                )
+                                            }
+                                            items(recentSearches) { recent ->
+                                                Row(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .clickable {
+                                                            searchQuery = recent
+                                                            isSearchSubmitted = true
+                                                            manualSearchTrigger++
+                                                        }
+                                                        .padding(vertical = 10.dp, horizontal = 4.dp),
+                                                    verticalAlignment = Alignment.CenterVertically
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.Filled.History,
+                                                        contentDescription = null,
+                                                        tint = MutedText,
+                                                        modifier = Modifier.size(20.dp)
+                                                    )
+                                                    Spacer(modifier = Modifier.width(12.dp))
+                                                    Text(
+                                                        text = recent,
+                                                        color = Color.White,
+                                                        fontSize = 15.sp,
+                                                        modifier = Modifier.weight(1f)
+                                                    )
+                                                    Icon(
+                                                        imageVector = Icons.Filled.Close,
+                                                        contentDescription = "Remove",
+                                                        tint = MutedText,
+                                                        modifier = Modifier
+                                                            .size(18.dp)
+                                                            .clickable {
+                                                                recentSearches = recentSearches.filterNot { it == recent }
+                                                            }
+                                                    )
+                                                }
+                                            }
+                                            item {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .padding(top = 12.dp),
+                                                    contentAlignment = Alignment.Center
+                                                ) {
+                                                    OutlinedButton(
+                                                        onClick = { recentSearches = emptyList() },
+                                                        shape = RoundedCornerShape(50)
+                                                    ) {
+                                                        Text("Clear recent searches", color = Color.White, fontSize = 13.sp)
+                                                    }
+                                                }
+                                            }
+                                        } else {
+                                            item {
+                                                Text(
+                                                    text = "No recent searches yet.",
+                                                    color = MutedText,
+                                                    fontSize = 14.sp,
+                                                    modifier = Modifier.padding(top = 24.dp)
+                                                )
                                             }
                                         }
-                                    }
-                                }
-                            }
+                                    } else {
+                                        if (!isSearchSubmitted) {
+                                            items(searchSuggestions) { suggestion ->
+                                                Row(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .clickable {
+                                                            focusManager.clearFocus()
+                                                            searchQuery = suggestion
+                                                            isSearchSubmitted = true
+                                                            manualSearchTrigger++
+                                                        }
+                                                        .padding(vertical = 9.dp, horizontal = 4.dp),
+                                                    verticalAlignment = Alignment.CenterVertically
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.Filled.Search,
+                                                        contentDescription = null,
+                                                        tint = MutedText,
+                                                        modifier = Modifier.size(20.dp)
+                                                    )
+                                                    Spacer(modifier = Modifier.width(14.dp))
+                                                    Text(
+                                                        text = suggestion,
+                                                        color = Color.White,
+                                                        fontSize = 15.sp,
+                                                        modifier = Modifier.weight(1f),
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis
+                                                    )
+                                                    Icon(
+                                                        imageVector = Icons.Filled.NorthWest,
+                                                        contentDescription = "Fill",
+                                                        tint = MutedText,
+                                                        modifier = Modifier.size(18.dp)
+                                                    )
+                                                }
+                                            }
+                                        }
 
-                            LibraryFilter.TOP_100 -> {
-                                val topSongs = playCounts.values
-                                    .sortedByDescending { it.second }
-                                    .take(100)
-                                    .map { it.first }
-                                if (topSongs.isEmpty()) {
-                                    EmptyStateText("Play songs and your My Top 100 chart will build automatically!")
-                                } else {
-                                    LazyColumn(
-                                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                                        contentPadding = PaddingValues(bottom = 140.dp)
-                                    ) {
-                                        items(topSongs) { song ->
+                                        if (searchFilter == SearchFilter.ARTISTS && groupedArtists.isNotEmpty()) {
+                                            items(groupedArtists) { artistName ->
+                                                Row(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .clip(RoundedCornerShape(8.dp))
+                                                        .clickable {
+                                                            searchQuery = artistName
+                                                            searchFilter = SearchFilter.SONGS
+                                                            isSearchSubmitted = true
+                                                            manualSearchTrigger++
+                                                        }
+                                                        .padding(vertical = 8.dp, horizontal = 4.dp),
+                                                    verticalAlignment = Alignment.CenterVertically
+                                                ) {
+                                                    Box(
+                                                        modifier = Modifier
+                                                            .size(50.dp)
+                                                            .clip(CircleShape)
+                                                            .background(CardDark),
+                                                        contentAlignment = Alignment.Center
+                                                    ) {
+                                                        ArtistImage(artistName)
+                                                    }
+                                                    Spacer(modifier = Modifier.width(12.dp))
+                                                    Column(modifier = Modifier.weight(1f)) {
+                                                        Text(
+                                                            text = artistName,
+                                                            color = Color.White,
+                                                            fontSize = 16.sp,
+                                                            fontWeight = FontWeight.SemiBold,
+                                                            maxLines = 1,
+                                                            overflow = TextOverflow.Ellipsis
+                                                        )
+                                                        Text(
+                                                            text = "Artist",
+                                                            color = MutedText,
+                                                            fontSize = 12.sp
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        items(searchResults) { song ->
                                             SpotifySongRow(
                                                 song = song,
                                                 isCurrent = currentSong?.url == song.url,
                                                 isLiked = likedSongs.any { it.url == song.url },
-                                                onClick = { playSong(song, topSongs) },
+                                                onClick = { playSong(song, searchResults) },
                                                 onToggleLike = { toggleLike(song) },
                                                 onOpenOptions = {
                                                     showVolumeInOptions = false
@@ -1422,12 +1338,112 @@ fun MusicPlayerApp() {
                                     }
                                 }
                             }
+                        }
 
-                            LibraryFilter.DOWNLOADS -> DownloadList(
-                                downloadedSongs,
-                                onPlay = { playSong(it, downloadedSongs) },
-                                onDelete = { song -> downloadedSongs = downloadedSongs.filterNot { it.url == song.url } }
-                            )
+                        // ==================== LIBRARY TAB ====================
+                        AppTab.LIBRARY -> {
+                            Column(modifier = Modifier.padding(horizontal = 16.dp)) {
+                                Spacer(modifier = Modifier.height(10.dp))
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = "Library",
+                                        color = Color.White,
+                                        fontSize = 24.sp,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        IconButton(onClick = { showCreatePlaylistDialog = true }) {
+                                            Icon(
+                                                imageVector = Icons.Filled.Add,
+                                                contentDescription = "Create Playlist",
+                                                tint = Color.White
+                                            )
+                                        }
+                                        IconButton(onClick = { showProfileDialog = true }) {
+                                            ProfileAvatar()
+                                        }
+                                    }
+                                }
+
+                                Spacer(modifier = Modifier.height(8.dp))
+
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    LibraryFilter.entries.forEach { filter ->
+                                        val selected = libraryFilter == filter
+                                        val tint = if (selected) Color.Black else Color.White
+                                        Column(
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .height(72.dp)
+                                                .clip(RoundedCornerShape(12.dp))
+                                                .background(if (selected) SpotifyGreen else CardDark)
+                                                .clickable {
+                                                    when (filter) {
+                                                        LibraryFilter.LIKED -> openPlaylistId = "_liked"
+                                                        LibraryFilter.TOP_100 -> openPlaylistId = "_top"
+                                                        LibraryFilter.DOWNLOADS -> openPlaylistId = "_downloads"
+                                                        LibraryFilter.PLAYLISTS -> libraryFilter = filter
+                                                    }
+                                                },
+                                            horizontalAlignment = Alignment.CenterHorizontally,
+                                            verticalArrangement = Arrangement.Center
+                                        ) {
+                                            Icon(
+                                                imageVector = when {
+                                                    filter.name.startsWith("LIKE") -> Icons.Filled.Favorite
+                                                    filter.name.startsWith("PLAY") -> Icons.Filled.LibraryMusic
+                                                    filter.name.startsWith("DOWN") -> Icons.Filled.Download
+                                                    else -> Icons.Filled.BarChart
+                                                },
+                                                contentDescription = null,
+                                                tint = tint
+                                            )
+                                            Text(filter.label, color = tint, fontSize = 11.sp, maxLines = 1)
+                                        }
+                                    }
+                                }
+
+                                Spacer(modifier = Modifier.height(12.dp))
+
+                                when (libraryFilter) {
+                                    LibraryFilter.LIKED -> {}
+
+                                    LibraryFilter.PLAYLISTS -> {
+                                        LazyColumn(
+                                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                                            contentPadding = PaddingValues(bottom = 140.dp)
+                                        ) {
+                                            items(playlists) { playlist ->
+                                                Row(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .clickable { openPlaylistId = playlist.id }
+                                                        .padding(vertical = 4.dp),
+                                                    verticalAlignment = Alignment.CenterVertically
+                                                ) {
+                                                    PlaylistCover(playlist.songs, 64.dp, playlist.cover)
+                                                    Spacer(modifier = Modifier.width(12.dp))
+                                                    Column {
+                                                        Text(playlist.name, color = Color.White, fontWeight = FontWeight.SemiBold)
+                                                        Text("Playlist • ${playlist.songs.size} songs", color = MutedText, fontSize = 12.sp)
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    LibraryFilter.TOP_100 -> {}
+
+                                    LibraryFilter.DOWNLOADS -> {}
+                                }
+                            }
                         }
                     }
                 }
@@ -1451,9 +1467,13 @@ fun MusicPlayerApp() {
                 )
         ) {
             currentSong?.let { song ->
-                val progress = if (durationMs > 0L) {
-                    (currentPositionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
-                } else 0f
+                val progress by animateFloatAsState(
+                    targetValue = if (durationMs > 0L) {
+                        (currentPositionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
+                    } else 0f,
+                    animationSpec = tween(if (isPlaying) 400 else 0, easing = LinearEasing),
+                    label = "progress"
+                )
                 var barWidthPx by remember { mutableFloatStateOf(1f) }
 
                 Column(
@@ -1613,7 +1633,7 @@ fun MusicPlayerApp() {
                                 }
                                 if (tab == AppTab.LIBRARY) {
                                     if (openPlaylistId != null) openPlaylistId = null
-                                    else libraryFilter = LibraryFilter.LIKED
+                                    else libraryFilter = LibraryFilter.PLAYLISTS
                                 }
                                 currentTab = tab
                                 if (tab != AppTab.SEARCH) {
@@ -1650,11 +1670,12 @@ fun MusicPlayerApp() {
         val song = currentSong!!
         val isLiked = likedSongs.any { it.url == song.url }
 
+        val playerSheet = rememberModalBottomSheetState(skipPartiallyExpanded = true)
         ModalBottomSheet(
             onDismissRequest = { showFullPlayer = false },
             containerColor = BgDark,
             dragHandle = null,
-            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+            sheetState = playerSheet
         ) {
             Column(
                 modifier = Modifier
@@ -1673,7 +1694,9 @@ fun MusicPlayerApp() {
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    IconButton(onClick = { showFullPlayer = false }) {
+                    IconButton(onClick = {
+                        scope.launch { playerSheet.hide() }.invokeOnCompletion { showFullPlayer = false }
+                    }) {
                         Icon(
                             imageVector = Icons.Filled.KeyboardArrowDown,
                             contentDescription = "Minimize",
@@ -2006,6 +2029,11 @@ fun MusicPlayerApp() {
                     }
                 }
 
+                if (showVolumeInOptions) OptionSheetRow(Icons.Filled.Equalizer, "Equalizer") {
+                    optionsSheetSong = null
+                    showEqualizer = true
+                }
+
                 HorizontalDivider(color = Color(0xFF333333), modifier = Modifier.padding(vertical = 8.dp))
 
                 OptionSheetRow(Icons.Filled.Share, "Share") {
@@ -2113,6 +2141,10 @@ fun MusicPlayerApp() {
                 }
             }
         }
+    }
+
+    WelcomeScreen(showProfileDialog) { imported ->
+        playlists = playlists.filterNot { old -> imported.any { it.id == old.id } } + imported
     }
 
     if (showProfileDialog) {

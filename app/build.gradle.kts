@@ -21,6 +21,8 @@ android {
 
     buildTypes {
         release {
+            // Same key as your test builds, so it installs over them and keeps downloads
+            signingConfig = signingConfigs.getByName("debug")
             optimization {
                 enable = true
                 packageScope = setOf("androidx.**", "kotlin.**", "kotlinx.**")

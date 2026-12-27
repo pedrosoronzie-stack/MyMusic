@@ -1,6 +1,14 @@
 package com.example.mymusic
 
+import androidx.compose.foundation.background
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.PlayCircle
+import androidx.compose.material.icons.filled.Shuffle
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.text.font.FontWeight
 import android.content.Context
+import android.media.MediaMetadataRetriever
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -78,39 +86,108 @@ object Downloads {
     }
 }
 
+private fun clock(total: Long): String {
+    val h = total / 3600
+    val m = total % 3600 / 60
+    val sec = total % 60
+    return if (h > 0) "%d:%02d:%02d".format(h, m, sec) else "%d:%02d".format(m, sec)
+}
+
+// Imported playlist songs have no saved length, so read it from the file
+private fun seconds(context: Context, song: SongItem): Long {
+    if (song.durationSeconds > 0) return song.durationSeconds
+    val reader = MediaMetadataRetriever()
+    return try {
+        reader.setDataSource(Downloads.file(context, song.url).path)
+        (reader.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLong() ?: 0L) / 1000
+    } catch (_: Exception) {
+        0L
+    } finally {
+        reader.release()
+    }
+}
+
+/** Playlist-style page for Liked Songs, My Top 100 and Downloads. */
 @Composable
-fun DownloadList(songs: List<SongItem>, onPlay: (SongItem) -> Unit, onDelete: (SongItem) -> Unit) {
+fun CollectionScreen(
+    title: String,
+    songs: List<SongItem>,
+    downloads: Boolean,
+    currentUrl: String?,
+    leftInSongMs: Long,
+    onBack: () -> Unit,
+    onPlay: (SongItem) -> Unit,
+    onShuffle: () -> Unit,
+    onOptions: (SongItem) -> Unit,
+    onDelete: (SongItem) -> Unit
+) {
     val context = LocalContext.current
-    if (songs.isEmpty()) Text("No downloads yet", color = Color.Gray)
-    LazyColumn(contentPadding = PaddingValues(bottom = 140.dp)) {
+    val owner = remember {
+        context.getSharedPreferences("account", 0)
+            .let { it.getString("customName", null) ?: it.getString("name", null) } ?: "You"
+    }
+    fun saved(song: SongItem) = Downloads.progress[song.url] == null && Downloads.file(context, song.url).exists()
+    val ready = if (downloads) songs.filter { saved(it) } else songs
+    val lengths = remember(ready) {
+        ready.map { if (Downloads.file(context, it.url).exists()) seconds(context, it) else it.durationSeconds }
+    }
+    val index = ready.indexOfFirst { it.url == currentUrl }
+
+    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 160.dp)) {
+        item {
+            Column(Modifier.background(Brush.verticalGradient(listOf(Color(0xFF535353), Color(0xFF121212))))
+                .fillMaxWidth().padding(16.dp)) {
+                RoundButton(Icons.AutoMirrored.Filled.ArrowBack, "Back", onBack)
+                Row(Modifier.padding(top = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+                    PlaylistCover(songs, 128.dp)
+                    Column(Modifier.padding(start = 16.dp)) {
+                        Text(title, color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold)
+                        Row(Modifier.padding(top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                            ProfileAvatar()
+                            Text("  $owner", color = Color.White, fontSize = 13.sp, maxLines = 1)
+                        }
+                    }
+                }
+                Row(Modifier.fillMaxWidth().padding(top = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text("${songs.size} songs", color = Color.LightGray, fontSize = 13.sp, modifier = Modifier.weight(1f))
+                    if (songs.isNotEmpty()) {
+                        IconButton(onClick = onShuffle) {
+                            Icon(Icons.Filled.Shuffle, "Shuffle play", tint = Color(0xFF1ED760))
+                        }
+                        IconButton(onClick = { onPlay(songs.first()) }) {
+                            Icon(Icons.Filled.PlayCircle, "Play", Modifier.size(48.dp), tint = Color(0xFF1ED760))
+                        }
+                    }
+                }
+                Box(Modifier.fillMaxWidth().padding(top = 16.dp), Alignment.Center) {
+                    // Total length, or time left while you play through this list
+                    WhitePill(
+                        if (index >= 0) "${clock(leftInSongMs / 1000 + lengths.drop(index + 1).sum())} left"
+                        else "Total time  ${clock(lengths.sum())}"
+                    ) {}
+                }
+            }
+        }
+        if (songs.isEmpty()) item { Text("Nothing here yet", Modifier.padding(16.dp), color = Color.Gray) }
         items(songs) { song ->
             val percent = Downloads.progress[song.url]
-            val file = Downloads.file(context, song.url)
-            val saved = percent == null && file.exists()
-            Row(Modifier.fillMaxWidth().clickable { onPlay(song) }.padding(vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically) {
-                AsyncImage(model = song.thumbnailUrl, contentDescription = null, modifier = Modifier.size(50.dp))
-                Column(Modifier.weight(1f).padding(horizontal = 12.dp)) {
-                    Text(song.title, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Text(
-                        when {
-                            saved -> "Downloaded • ${file.length() / 100_000 / 10.0} MB"
-                            percent == null -> "Not downloaded"
-                            percent < 0 -> "Download failed, tap the arrow to retry"
-                            else -> "Downloading $percent%"
-                        },
-                        color = if (saved) Color(0xFF1ED760) else Color.Gray, fontSize = 12.sp
-                    )
+            TrackRow(song, {
+                if (downloads) {
+                    if (percent != null && percent >= 0) Text("$percent%", color = Color.Gray)
+                    else {
+                        if (!saved(song)) IconButton(onClick = { Downloads.start(context, song) }) {
+                            Icon(Icons.Filled.Download, "Retry download", tint = Color.White)
+                        }
+                        IconButton(onClick = {
+                            Downloads.file(context, song.url).delete()
+                            Downloads.progress.remove(song.url)
+                            onDelete(song)
+                        }) { Icon(Icons.Filled.Delete, "Delete", tint = Color.Gray) }
+                    }
+                } else IconButton(onClick = { onOptions(song) }) {
+                    Icon(Icons.Filled.MoreVert, "Options", tint = Color.Gray)
                 }
-                if (!saved && (percent == null || percent < 0)) IconButton(onClick = { Downloads.start(context, song) }) {
-                    Icon(Icons.Filled.Download, "Download", tint = Color.White)
-                }
-                IconButton(enabled = saved || percent == null || percent < 0, onClick = {
-                    file.delete()
-                    Downloads.progress.remove(song.url)
-                    onDelete(song)
-                }) { Icon(Icons.Filled.Delete, "Delete", tint = Color.Gray) }
-            }
+            }) { onPlay(song) }
         }
     }
 }

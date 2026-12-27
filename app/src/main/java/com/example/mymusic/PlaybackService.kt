@@ -1,8 +1,9 @@
 package com.example.mymusic
 
 import android.net.Uri
+import android.media.audiofx.Equalizer
+import androidx.media3.exoplayer.source.ShuffleOrder
 import kotlin.math.PI
-import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.sin
 import android.os.Handler
@@ -29,9 +30,15 @@ class PlaybackService : MediaSessionService() {
 
     private var mediaSession: MediaSession? = null
     private var ticker: Runnable? = null
-    private var tailPlayer: ExoPlayer? = null
+    private var players = emptyList<ExoPlayer>()
+
+    private var equalizer: Equalizer? = null
 
     companion object {
+        var eqBands = emptyList<Int>() // centre frequencies in Hz
+            private set
+        var eqLimitDb = 12f
+            private set
         @Volatile private var fadeOutAt = -10_000L
         fun fadeOut() { fadeOutAt = SystemClock.elapsedRealtime() }
         fun cancelFadeOut() { fadeOutAt = -10_000L }
@@ -68,53 +75,84 @@ class PlaybackService : MediaSessionService() {
                 .build()
         }
 
-        val player = ExoPlayer.Builder(this)
-            .setMediaSourceFactory(DefaultMediaSourceFactory(resolver))
-            .setAudioAttributes(audioAttributes, true)
-            .setHandleAudioBecomingNoisy(true) // Auto-pauses if headphones disconnect
-            .build()
-
-        // A rejected (403) link is thrown away and fetched again, up to twice per track
+        // Two identical players: one plays while the other gets the next song ready
         val retries = mutableMapOf<String, Int>()
-        player.addListener(object : Player.Listener {
-            override fun onPlayerError(error: PlaybackException) {
-                val id = player.currentMediaItem?.mediaId ?: return
-                val code = (error.cause as? HttpDataSource.InvalidResponseCodeException)?.responseCode
-                val tries = retries[id] ?: 0
-                if (code == 403 && tries < 2) {
-                    retries[id] = tries + 1
-                    cache.remove(id)
-                    player.prepare()
+        fun makePlayer(focus: Boolean): ExoPlayer {
+            val p = ExoPlayer.Builder(this)
+                .setMediaSourceFactory(DefaultMediaSourceFactory(resolver))
+                .setAudioAttributes(audioAttributes, focus)
+                .setHandleAudioBecomingNoisy(true) // Auto-pauses if headphones disconnect
+                .build()
+            // A rejected (403) link is fetched again, up to twice per track
+            p.addListener(object : Player.Listener {
+                override fun onPlayerError(error: PlaybackException) {
+                    val id = p.currentMediaItem?.mediaId ?: return
+                    val code = (error.cause as? HttpDataSource.InvalidResponseCodeException)?.responseCode
+                    val tries = retries[id] ?: 0
+                    if (code == 403 && tries < 2) {
+                        retries[id] = tries + 1
+                        cache.remove(id)
+                        p.prepare()
+                    }
                 }
-            }
 
-            override fun onPlaybackStateChanged(state: Int) {
-                if (state == Player.STATE_READY) retries.remove(player.currentMediaItem?.mediaId)
-            }
-        })
+                override fun onPlaybackStateChanged(state: Int) {
+                    if (state == Player.STATE_READY) retries.remove(p.currentMediaItem?.mediaId)
+                }
+            })
+            return p
+        }
 
-        // Second player: finishes the old song while the main one starts the next
-        val tail = ExoPlayer.Builder(this)
-            .setMediaSourceFactory(DefaultMediaSourceFactory(resolver))
-            .setAudioAttributes(audioAttributes, false)
-            .build()
-        tailPlayer = tail
+        var active = makePlayer(true)
+        var spare = makePlayer(false)
+        val session = (getSystemService(AUDIO_SERVICE) as android.media.AudioManager).generateAudioSessionId()
+        active.audioSessionId = session
+        spare.audioSessionId = session
+        try {
+            val eq = Equalizer(0, session)
+            equalizer = eq
+            eqBands = List(eq.numberOfBands.toInt()) { eq.getCenterFreq(it.toShort()) / 1000 }
+            eqLimitDb = eq.bandLevelRange[1] / 100f
+        } catch (_: Exception) {
+        }
+        var eqApplied = ""
+        val store = LibraryStore(this)
+        var playedMs = 0L
+        var lastTick = SystemClock.elapsedRealtime()
+        players = listOf(active, spare)
 
         val cross = 5000L
-        var preparedFor: String? = null
         var startedAt = -1L
-        var warmAt = -1L // tail is playing muted, catching up
-        var handAt = -1L // moving the old song over to the tail
+        var length = cross
         var incoming: String? = null
 
-        fun stopTail() {
-            tail.stop()
-            tail.clearMediaItems()
-            preparedFor = null
+        fun clearSpare() {
+            spare.stop()
+            spare.clearMediaItems()
             startedAt = -1L
-            warmAt = -1L
-            handAt = -1L
-            tail.setPlaybackSpeed(1f)
+        }
+
+        fun ids(p: Player) = List(p.mediaItemCount) { p.getMediaItemAt(it).mediaId }
+
+        // True if the spare holds the current queue, waiting at the next song
+        fun spareMatches() = spare.currentMediaItemIndex == active.nextMediaItemIndex && ids(spare) == ids(active)
+
+        fun prepareSpare() {
+            val items = List(active.mediaItemCount) { active.getMediaItemAt(it) }
+            spare.pauseAtEndOfMediaItems = false
+            spare.playWhenReady = false
+            spare.setMediaItems(items, active.nextMediaItemIndex, 0L)
+            spare.repeatMode = active.repeatMode
+            spare.shuffleModeEnabled = active.shuffleModeEnabled
+            if (active.shuffleModeEnabled) {
+                // Copy the shuffle order, so songs don't repeat after switching players
+                val timeline = active.currentTimeline
+                val order = generateSequence(timeline.getFirstWindowIndex(true).takeIf { it >= 0 }) {
+                    timeline.getNextWindowIndex(it, Player.REPEAT_MODE_OFF, true).takeIf { n -> n >= 0 }
+                }.toList().toIntArray()
+                spare.setShuffleOrder(ShuffleOrder.DefaultShuffleOrder(order, System.currentTimeMillis()))
+            }
+            spare.prepare()
         }
 
         val prefs = settingsPrefs(this)
@@ -122,83 +160,82 @@ class PlaybackService : MediaSessionService() {
         ticker = object : Runnable {
             override fun run() {
                 val now = SystemClock.elapsedRealtime()
-                val volume = prefs.getFloat("volume", 1f)
-                val enabled = prefs.getBoolean("fade", true)
-                val item = player.currentMediaItem
-                val id = item?.mediaId
-                val position = player.currentPosition
-                val duration = player.duration
-                val remaining = duration - position
-                val canCross = enabled && duration > 20_000 && player.hasNextMediaItem() &&
-                        player.repeatMode != Player.REPEAT_MODE_ONE
-                var fade = 1f
-
-                // Pause, or a different song picked by hand, ends the overlap
-                if (startedAt >= 0 && (!player.playWhenReady || id != incoming)) stopTail()
-
-                if (startedAt >= 0) {
-                    // Don't move the fade along while the new song is still loading
-                    if (player.playbackState == Player.STATE_BUFFERING) startedAt += 20
-                    val t = ((now - startedAt) / cross.toFloat()).coerceIn(0f, 1f)
-                    fade = sin(t * PI / 2).toFloat()
-                    tail.volume = volume * cos(t * PI / 2).toFloat()
-                    if (t >= 1f) stopTail()
-                } else {
-                    if (preparedFor != null && preparedFor != id) stopTail()
-                    if (warmAt >= 0 && !player.playWhenReady) stopTail()
-                    val lead = cross + 1500
-                    // Load the ending early, so there's no gap when the overlap starts
-                    if (canCross && item != null && preparedFor != id && remaining in 1..20_000) {
-                        tail.setMediaItem(item, (duration - lead).coerceAtLeast(0))
-                        tail.prepare()
-                        preparedFor = id
-                    }
-                    if (handAt >= 0) {
-                        // 120 ms blend between the two copies, so there's no click or gap
-                        val k = ((now - handAt) / 120f).coerceIn(0f, 1f)
-                        tail.volume = volume * k
-                        fade = 1f - k
-                        if (k >= 1f) {
-                            player.seekToNextMediaItem()
-                            incoming = player.currentMediaItem?.mediaId
-                            startedAt = now
-                            handAt = -1L
-                            warmAt = -1L
-                        }
-                    } else if (warmAt >= 0) {
-                        val lag = position - tail.currentPosition
-                        if (tail.isPlaying && now - warmAt in 200..239) {
-                            tail.setPlaybackSpeed((1f + lag / 500f).coerceIn(0.9f, 1.2f))
-                        }
-                        if ((now - warmAt > 300 && abs(lag) < 30) || now - warmAt > 1200) {
-                            tail.setPlaybackSpeed(1f)
-                            handAt = now
-                        }
-                    } else if (canCross && player.isPlaying && preparedFor == id && remaining <= lead &&
-                        tail.playbackState == Player.STATE_READY
-                    ) {
-                        if (abs(tail.currentPosition - position) > 800) tail.seekTo(position)
-                        else {
-                            tail.volume = 0f
-                            tail.play()
-                            warmAt = now
-                        }
-                    } else if (enabled) {
-                        // Short fades for songs you pick yourself and for the last song
-                        fade = (position / 1000f).coerceIn(0f, 1f)
-                        if (!canCross && duration > 0) fade = minOf(fade, (remaining / 3000f).coerceIn(0f, 1f))
-                        val since = now - fadeOutAt
-                        if (since < 1500) fade = minOf(fade, (1f - since / 300f).coerceAtLeast(0f))
+                // Count real listening time for the weekly stats, saved every 10 seconds
+                if (active.isPlaying && !prefs.getBoolean("private", false)) playedMs += now - lastTick
+                lastTick = now
+                if (playedMs >= 10_000) {
+                    store.addListened(dayOf(System.currentTimeMillis()), playedMs / 1000)
+                    playedMs %= 1000
+                }
+                val saver = prefs.getBoolean("dataSaver", false)
+                if (saver != YouTubeMusicClient.dataSaver) {
+                    YouTubeMusicClient.dataSaver = saver
+                    cache.clear()
+                    clearSpare()
+                }
+                val eqOn = prefs.getBoolean("eqOn", false)
+                val eqLevels = prefs.getString("eqLevels", "").orEmpty()
+                if ("$eqOn$eqLevels" != eqApplied) {
+                    eqApplied = "$eqOn$eqLevels"
+                    equalizer?.let { eq ->
+                        eqLevels.split(",").mapNotNull { it.toFloatOrNull() }.take(eqBands.size)
+                            .forEachIndexed { i, db -> eq.setBandLevel(i.toShort(), (db * 100).toInt().toShort()) }
+                        eq.enabled = eqOn
                     }
                 }
-                player.volume = volume * fade
+                val volume = prefs.getFloat("volume", 1f)
+                val enabled = prefs.getBoolean("fade", true)
+                val position = active.currentPosition
+                val duration = active.duration
+                val remaining = duration - position
+                val canCross = enabled && duration > 20_000 && active.hasNextMediaItem() &&
+                        active.repeatMode != Player.REPEAT_MODE_ONE
+                var fade = 1f
+
+                // Pause, or picking another song, ends the overlap
+                if (startedAt >= 0 && (!active.playWhenReady || active.currentMediaItem?.mediaId != incoming)) clearSpare()
+
+                if (startedAt >= 0) {
+                    val t = ((now - startedAt) / length.toFloat()).coerceIn(0f, 1f)
+                    fade = sin(t * PI / 2).toFloat()
+                    spare.volume = volume * cos(t * PI / 2).toFloat()
+                    if (t >= 1f) clearSpare()
+                } else {
+                    if (canCross && remaining in 1000..30_000 && (spare.mediaItemCount == 0 || !spareMatches())) {
+                        prepareSpare()
+                    }
+                    if (canCross && active.isPlaying && remaining in 1000..cross &&
+                        spare.playbackState == Player.STATE_READY && spareMatches()
+                    ) {
+                        // The old song is never touched: only the new one starts, on the other player
+                        val old = active
+                        val new = spare
+                        old.pauseAtEndOfMediaItems = true
+                        old.setAudioAttributes(audioAttributes, false)
+                        new.setAudioAttributes(audioAttributes, true)
+                        new.volume = 0f
+                        new.play()
+                        active = new
+                        spare = old
+                        mediaSession?.player = new
+                        incoming = new.currentMediaItem?.mediaId
+                        length = remaining
+                        startedAt = now
+                        fade = 0f
+                    } else if (enabled) {
+                        // Short fades for songs you pick yourself and for the last song
+                        fade = (position / 600f).coerceIn(0f, 1f)
+                        if (!canCross && duration > 0) fade = minOf(fade, (remaining / 3000f).coerceIn(0f, 1f))
+                        val since = now - fadeOutAt
+                        if (since < 1000) fade = minOf(fade, (1f - since / 150f).coerceAtLeast(0f))
+                    }
+                }
+                active.volume = volume * fade
                 handler.postDelayed(this, 20)
             }
         }.also { handler.post(it) }
 
-        player.setPreloadConfiguration(ExoPlayer.PreloadConfiguration(10_000_000L))
-
-        mediaSession = MediaSession.Builder(this, player).build()
+        mediaSession = MediaSession.Builder(this, active).build()
     }
 
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? {
@@ -207,12 +244,10 @@ class PlaybackService : MediaSessionService() {
 
     override fun onDestroy() {
         ticker?.let { Handler(Looper.getMainLooper()).removeCallbacks(it) }
-        tailPlayer?.release()
-        mediaSession?.run {
-            player.release()
-            release()
-            mediaSession = null
-        }
+        mediaSession?.release()
+        mediaSession = null
+        players.forEach { it.release() }
+        equalizer?.release()
         super.onDestroy()
     }
 }

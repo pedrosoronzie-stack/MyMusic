@@ -281,34 +281,12 @@ fun ProfileMenu(
         "edit" -> EditProfileDialog(back)
         "account" -> AccountDialog(onDismiss = back, onImport = onImport)
         "update" -> UpdateDialog(manual = true, onDismiss = back)
-        else -> AlertDialog(
-            onDismissRequest = back,
-            title = { Text(current) },
-            text = {
-                Column(Modifier.verticalScroll(rememberScrollState())) {
-                    when (current) {
-                        "Settings" -> {
-                            SettingSwitch("Autoplay similar songs", "autoplay")
-                            SettingSwitch("Crossfade between songs", "fade")
-                            SettingSwitch("Check for updates on launch", "autoUpdate")
-                            MenuRow("Clear search history", onClearSearches)
-                            MenuRow("Clear recently played", onClearRecent)
-                        }
-                        "Recents" -> recent.forEach { song -> MenuRow(song.title) { onPlay(song); onDismiss() } }
-                        else -> {
-                            Text("Total plays: ${plays.values.sumOf { it.second }}")
-                            Text("Different songs: ${plays.size}")
-                            Text("Liked songs: $likedCount")
-                            Text("Top artists", Modifier.padding(top = 12.dp), color = green)
-                            plays.values.groupBy { it.first.artist }
-                                .mapValues { e -> e.value.sumOf { it.second } }
-                                .entries.sortedByDescending { it.value }.take(5)
-                                .forEach { Text("${it.key}  •  ${it.value} plays") }
-                        }
-                    }
-                }
-            },
-            confirmButton = { TextButton(onClick = back) { Text("Back", color = green) } }
-        )
+        "Statistics" -> StatsPage(back)
+        "Recents" -> RecentsPage(back) { onPlay(it); onDismiss() }
+        else -> SettingsPage(back, { page = it }, onClearSearches, onClearRecent) {
+            context.getSharedPreferences("account", 0).edit().clear().apply()
+            settingsPrefs(context).edit().putBoolean("welcomed", false).apply()
+            onDismiss()
+        }
     }
 }

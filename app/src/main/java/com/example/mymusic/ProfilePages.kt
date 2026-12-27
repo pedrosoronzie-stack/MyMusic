@@ -1,0 +1,293 @@
+package com.example.mymusic
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import coil3.compose.AsyncImage
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.TimeZone
+
+private val bg = Color(0xFF121212)
+private val tile = Color(0xFF242424)
+private val green = Color(0xFF1ED760)
+
+// Days since 1970 in the phone's time zone
+fun dayOf(ms: Long) = (ms + TimeZone.getDefault().getOffset(ms)) / 86_400_000
+private fun date(ms: Long, pattern: String) = SimpleDateFormat(pattern, Locale.getDefault()).format(Date(ms))
+
+@Composable
+private fun Page(title: String, onBack: () -> Unit, content: @Composable ColumnScope.() -> Unit) {
+    Dialog(onDismissRequest = onBack, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        Column(Modifier.fillMaxSize().background(bg).statusBarsPadding()) {
+            Box(Modifier.fillMaxWidth().padding(4.dp)) {
+                IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back", tint = Color.White) }
+                Text(title, Modifier.align(Alignment.Center), color = Color.White, fontWeight = FontWeight.Bold)
+            }
+            content()
+        }
+    }
+}
+
+@Composable
+private fun Heading(text: String) = Text(text, Modifier.padding(top = 16.dp, bottom = 8.dp),
+    color = Color.White, fontSize = 22.sp, fontWeight = FontWeight.ExtraBold)
+
+@Composable
+private fun SongLine(song: SongItem, detail: String, onClick: () -> Unit) {
+    Row(Modifier.fillMaxWidth().clickable(onClick = onClick).padding(vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically) {
+        AsyncImage(model = song.thumbnailUrl, contentDescription = null, contentScale = ContentScale.Crop,
+            modifier = Modifier.size(58.dp).clip(RoundedCornerShape(4.dp)))
+        Column(Modifier.weight(1f).padding(horizontal = 14.dp)) {
+            Text(song.title, color = Color.White, maxLines = 1)
+            Text(detail, color = Color.Gray, fontSize = 13.sp, maxLines = 1)
+        }
+        Icon(Icons.Filled.PlayCircle, "Play", tint = Color.Gray)
+    }
+}
+
+@Composable
+fun RecentsPage(onBack: () -> Unit, onPlay: (SongItem) -> Unit) {
+    val context = LocalContext.current
+    val history = remember { LibraryStore(context).history().asReversed() }
+    val today = dayOf(System.currentTimeMillis())
+    Page("Recents", onBack) {
+        if (history.isEmpty()) Text("Songs you play will show up here.", Modifier.padding(16.dp), color = Color.Gray)
+        LazyColumn(contentPadding = PaddingValues(16.dp)) {
+            history.groupBy { dayOf(it.second) }.forEach { (day, plays) ->
+                item {
+                    Heading(when (day) {
+                        today -> "Today"
+                        today - 1 -> "Yesterday"
+                        else -> date(plays.first().second, "EEEE, MMM d")
+                    })
+                }
+                // One row per song per day, with how often it played
+                items(plays.groupBy { it.first.url }.values.toList()) { same ->
+                    val (song, time) = same.first()
+                    val count = if (same.size > 1) "${same.size} plays • " else ""
+                    SongLine(song, "$count${song.artist} • ${date(time, "h:mm a")}") { onPlay(song) }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun StatCard(label: String, value: String, art: String?, round: Boolean = false) {
+    Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).background(tile).padding(12.dp)) {
+        Text(label, color = Color.LightGray, fontSize = 12.sp)
+        Text(value, color = Color.White, fontSize = if (art == null) 44.sp else 17.sp,
+            fontWeight = FontWeight.ExtraBold, maxLines = 2)
+        if (art != null) AsyncImage(model = art, contentDescription = null, contentScale = ContentScale.Crop,
+            modifier = Modifier.padding(top = 8.dp).fillMaxWidth().aspectRatio(1f)
+                .clip(if (round) CircleShape else RoundedCornerShape(4.dp)))
+    }
+}
+
+@Composable
+fun StatsPage(onBack: () -> Unit) {
+    val context = LocalContext.current
+    val store = remember { LibraryStore(context) }
+    val history = remember { store.history() }
+    // Weeks start on Monday; day 0 (Jan 1 1970) was a Thursday
+    fun weekStart(day: Long) = day - (day + 3) % 7
+    val thisWeek = weekStart(dayOf(System.currentTimeMillis()))
+    fun minutes(start: Long) = (start until start + 7).sumOf { store.listened(it) } / 60
+    fun range(start: Long) =
+        "${date(start * 86_400_000 + 43_200_000, "MMM d")} – ${date((start + 6) * 86_400_000 + 43_200_000, "MMM d")}"
+    val week = history.filter { weekStart(dayOf(it.second)) == thisWeek }.map { it.first }
+    val topSong = week.groupBy { it.url }.values.maxByOrNull { it.size }
+    val topArtist = week.groupBy { it.artist }.values.maxByOrNull { it.size }
+
+    Page("Listening stats", onBack) {
+        LazyColumn(contentPadding = PaddingValues(16.dp)) {
+            item {
+                Heading("This week")
+                Text(range(thisWeek), color = Color.Gray, modifier = Modifier.padding(bottom = 12.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        StatCard("Minutes listened", "${minutes(thisWeek)}", null)
+                        if (topSong != null) StatCard("Top song", topSong[0].title, topSong[0].thumbnailUrl)
+                    }
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        if (topArtist != null) StatCard("Top artist", topArtist[0].artist, topArtist[0].thumbnailUrl, true)
+                        StatCard("Songs played", "${week.size}", null)
+                    }
+                }
+                Heading("Past weeks")
+            }
+            items((1..4).map { thisWeek - it * 7 }) { start ->
+                Column(Modifier.fillMaxWidth().padding(vertical = 4.dp).clip(RoundedCornerShape(8.dp))
+                    .background(tile).padding(14.dp)) {
+                    Text(range(start), color = Color.White, fontWeight = FontWeight.Bold)
+                    val mins = minutes(start)
+                    Text(if (mins == 0L) "No listening stats for this week" else "$mins minutes listened",
+                        color = Color.Gray, fontSize = 13.sp)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ToggleTile(icon: ImageVector, label: String, key: String, modifier: Modifier) {
+    val prefs = settingsPrefs(LocalContext.current)
+    var on by remember { mutableStateOf(prefs.getBoolean(key, false)) }
+    Column(modifier.clip(RoundedCornerShape(8.dp)).background(tile)
+        .clickable { on = !on; prefs.edit().putBoolean(key, on).apply() }.padding(14.dp),
+        horizontalAlignment = Alignment.CenterHorizontally) {
+        Icon(icon, null, tint = if (on) green else Color.White)
+        Text(label, color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+        Text(if (on) "On" else "Off", color = if (on) green else Color.Gray, fontSize = 12.sp)
+    }
+}
+
+@Composable
+private fun Line(icon: ImageVector?, title: String, detail: String, onClick: () -> Unit) {
+    Row(Modifier.fillMaxWidth().clickable(onClick = onClick).padding(vertical = 14.dp),
+        verticalAlignment = Alignment.CenterVertically) {
+        if (icon != null) Icon(icon, null, Modifier.padding(end = 16.dp), tint = Color.White)
+        Column {
+            Text(title, color = Color.White, fontSize = 16.sp)
+            Text(detail, color = Color.Gray, fontSize = 13.sp)
+        }
+    }
+}
+
+@Composable
+private fun Toggle(title: String, key: String) {
+    val prefs = settingsPrefs(LocalContext.current)
+    var on by remember { mutableStateOf(prefs.getBoolean(key, true)) }
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Text(title, Modifier.weight(1f), color = Color.White)
+        Switch(on, { on = it; prefs.edit().putBoolean(key, it).apply() })
+    }
+}
+
+@Composable
+fun SettingsPage(
+    onBack: () -> Unit,
+    onOpen: (String) -> Unit,
+    onClearSearches: () -> Unit,
+    onClearRecent: () -> Unit,
+    onLogOut: () -> Unit
+) {
+    val context = LocalContext.current
+    var section by remember { mutableStateOf("") }
+    var equalizer by remember { mutableStateOf(false) }
+    var note by remember { mutableStateOf("") }
+    Page(section.ifEmpty { "Settings" }, { if (section.isEmpty()) onBack() else { section = ""; note = "" } }) {
+        LazyColumn(contentPadding = PaddingValues(16.dp)) {
+            item {
+                when (section) {
+                    "" -> {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            ToggleTile(Icons.Filled.DataUsage, "Data saver", "dataSaver", Modifier.weight(1f))
+                            ToggleTile(Icons.Filled.VisibilityOff, "Private session", "private", Modifier.weight(1f))
+                        }
+                        Spacer(Modifier.height(16.dp))
+                        Line(Icons.Filled.AccountCircle, "Account", "Google account • Edit profile") { section = "Account" }
+                        Line(Icons.Filled.VolumeUp, "Playback", "Crossfade • Autoplay • Equalizer") { section = "Playback" }
+                        Line(Icons.Filled.Lock, "Privacy", "Search history • Recently played") { section = "Privacy" }
+                        Line(Icons.Filled.Info, "About", "Version • Updates") { section = "About" }
+                    }
+                    "Account" -> {
+                        Line(null, "Google account", "Sign in and sync playlists") { onOpen("account") }
+                        Line(null, "Edit profile", "Name and photo") { onOpen("edit") }
+                        Line(null, "Log out", "Removes your Google profile from this app", onLogOut)
+                    }
+                    "Playback" -> {
+                        Toggle("Crossfade between songs", "fade")
+                        Toggle("Autoplay similar songs", "autoplay")
+                        Line(null, "Equalizer", "Bass, vocal, treble") { equalizer = true }
+                    }
+                    "Privacy" -> {
+                        Line(null, "Clear search history", "Removes your recent searches") {
+                            onClearSearches(); note = "Search history cleared"
+                        }
+                        Line(null, "Clear recently played", "Also clears Recents and weekly top songs") {
+                            onClearRecent(); LibraryStore(context).clearHistory(); note = "Recently played cleared"
+                        }
+                    }
+                    else -> {
+                        val version = context.packageManager.getPackageInfo(context.packageName, 0).versionName
+                        Line(null, "Version", "MyMusic $version") {}
+                        Line(null, "Check for updates", "From GitHub") { onOpen("update") }
+                        Toggle("Check for updates on launch", "autoUpdate")
+                    }
+                }
+                Text(note, color = green)
+            }
+        }
+    }
+    if (equalizer) EqualizerDialog { equalizer = false }
+}
+
+/** First-launch sign-in screen. */
+@Composable
+fun WelcomeScreen(recheck: Boolean, onImport: (List<UserPlaylist>) -> Unit) {
+    val context = LocalContext.current
+    val prefs = remember { settingsPrefs(context) }
+    val account = remember { context.getSharedPreferences("account", 0) }
+    var show by remember { mutableStateOf(!prefs.getBoolean("welcomed", false) && account.getString("name", null) == null) }
+    var signIn by remember { mutableStateOf(false) }
+    LaunchedEffect(recheck) {
+        if (!recheck) show = !prefs.getBoolean("welcomed", false) && account.getString("name", null) == null
+    }
+    if (!show) return
+    fun done() {
+        prefs.edit().putBoolean("welcomed", true).apply()
+        show = false
+    }
+    Dialog(onDismissRequest = ::done, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        Column(
+            Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(Color(0xFF1F4D36), bg, bg))).padding(28.dp),
+            Arrangement.Bottom, Alignment.CenterHorizontally
+        ) {
+            Spacer(Modifier.weight(1f))
+            Icon(Icons.Filled.GraphicEq, null, Modifier.size(72.dp), tint = green)
+            Text("All your songs.\nFree on MyMusic.", Modifier.padding(vertical = 24.dp), color = Color.White,
+                fontSize = 28.sp, lineHeight = 34.sp, fontWeight = FontWeight.ExtraBold, textAlign = TextAlign.Center)
+            Spacer(Modifier.weight(1f))
+            Button(onClick = { signIn = true }, Modifier.fillMaxWidth().height(52.dp),
+                colors = ButtonDefaults.buttonColors(green, Color.Black)) {
+                Text("Sign up free", fontWeight = FontWeight.Bold)
+            }
+            OutlinedButton(onClick = { signIn = true }, Modifier.fillMaxWidth().padding(top = 12.dp).height(52.dp)) {
+                Text("Log in", color = Color.White, fontWeight = FontWeight.Bold)
+            }
+            TextButton(onClick = ::done) { Text("Continue as guest", color = Color.Gray) }
+            Spacer(Modifier.height(32.dp))
+        }
+    }
+    if (signIn) AccountDialog(onDismiss = {
+        signIn = false
+        if (account.getString("name", null) != null) done()
+    }, onImport = onImport, onGuest = { signIn = false; done() })
+}

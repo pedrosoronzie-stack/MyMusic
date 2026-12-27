@@ -73,3 +73,46 @@ suspend fun currentCharts(): List<SongItem> = coroutineScope {
             }
         }.awaitAll().filterNotNull()
 }
+
+private suspend fun safeSongs(query: String): List<SongItem> = try {
+    YouTubeMusicClient.songs(query).filter { it.isSingle() }
+} catch (e: CancellationException) {
+    throw e
+} catch (_: Exception) {
+    emptyList()
+}
+
+// Runs the searches together, then takes one from each in turn
+private suspend fun mix(queries: List<String>): List<SongItem> = coroutineScope {
+    val results = queries.map { q -> async { safeSongs(q) } }.awaitAll()
+    (0 until 10).flatMap { i -> results.mapNotNull { it.getOrNull(i) } }.distinctBy { it.url }
+}
+
+/** Only songs from the picked genres. Up to 6 per load; refresh rotates them. */
+suspend fun genreMix(saved: String, query: (String) -> String): List<SongItem> =
+    mix(pickedGenres(saved).shuffled().take(6).map(query))
+
+// Words in your song titles and artists, and what to search for them
+private val tasteWords = listOf(
+    "phonk" to "phonk", "funkot" to "funkot", "remix" to "dj remix", "dj " to "dj remix",
+    "slowed" to "slowed reverb", "reverb" to "slowed reverb", "lofi" to "lofi", "kpop" to "kpop"
+)
+
+/** Your two most played styles and three top artists, strongest first. */
+fun tasteQueries(recent: List<SongItem>, plays: Map<String, Pair<SongItem, Int>>): List<String> {
+    val heard = plays.values.map { it.first to it.second } +
+            recent.take(10).mapIndexed { i, song -> song to 10 - i }
+    val styles = mutableMapOf<String, Int>()
+    val artists = mutableMapOf<String, Int>()
+    heard.forEach { (song, weight) ->
+        val text = "${song.title} ${song.artist} "
+        tasteWords.filter { text.contains(it.first, ignoreCase = true) }.map { it.second }.distinct()
+            .forEach { styles.merge(it, weight, Int::plus) }
+        artists.merge(song.artist, weight, Int::plus)
+    }
+    fun top(m: Map<String, Int>, n: Int) = m.entries.sortedByDescending { it.value }.take(n).map { it.key }
+    val indo = heard.any { (s, _) -> listOf("indo", "lagu", "funkot").any { s.title.contains(it, true) } }
+    return top(styles, 2).map { if (indo && it == "dj remix") "dj remix indonesia" else it } + top(artists, 3)
+}
+
+suspend fun tasteMix(queries: List<String>): List<SongItem> = mix(queries)

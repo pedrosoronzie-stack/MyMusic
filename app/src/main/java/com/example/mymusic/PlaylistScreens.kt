@@ -57,7 +57,7 @@ private fun Art(url: String?, modifier: Modifier) =
     AsyncImage(model = url, contentDescription = null, modifier = modifier, contentScale = ContentScale.Crop)
 
 @Composable
-private fun TrackRow(song: SongItem, icon: @Composable () -> Unit, onClick: () -> Unit) {
+fun TrackRow(song: SongItem, icon: @Composable () -> Unit, onClick: () -> Unit) {
     Row(Modifier.fillMaxWidth().clickable(onClick = onClick).padding(horizontal = 16.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically) {
         Art(song.thumbnailUrl, Modifier.size(48.dp).clip(RoundedCornerShape(4.dp)))
@@ -223,11 +223,11 @@ fun PlaylistDetail(
 }
 
 @Composable
-private fun RoundButton(icon: ImageVector, label: String, onClick: () -> Unit) =
+fun RoundButton(icon: ImageVector, label: String, onClick: () -> Unit) =
     IconButton(onClick, Modifier.background(Color(0x66000000), CircleShape)) { Icon(icon, label, tint = Color.White) }
 
 @Composable
-private fun WhitePill(label: String, onClick: () -> Unit) =
+fun WhitePill(label: String, onClick: () -> Unit) =
     Button(onClick, colors = ButtonDefaults.buttonColors(Color.White, Color.Black)) {
         Text(label, fontWeight = FontWeight.Bold)
     }

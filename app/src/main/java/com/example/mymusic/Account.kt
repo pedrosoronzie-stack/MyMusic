@@ -1,5 +1,8 @@
 package com.example.mymusic
 
+import com.google.android.gms.common.AccountPicker
+import android.accounts.AccountManager
+import android.accounts.Account
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.text.style.TextAlign
@@ -93,13 +96,21 @@ fun AccountDialog(
         scope.launch {
             status = try {
                 val me = get("https://www.googleapis.com/oauth2/v3/userinfo", token)
-                name = me.optString("name", "Google user")
-                email = me.optString("email")
-                photo = me.optString("picture")
-                prefs.edit().putString("name", name).putString("email", email)
-                    .putString("photo", photo).apply()
                 val lists = youtubePlaylists(token)
-                onImport(lists)
+                val before = libraryName(context)
+                if (prefs.getString("provider", null) != "email") {
+                    name = me.optString("name", "Google user")
+                    email = me.optString("email")
+                    photo = me.optString("picture")
+                    prefs.edit().putString("name", name).putString("email", email)
+                        .putString("photo", photo).apply()
+                }
+                if (libraryName(context) == before) onImport(lists)
+                else {
+                    // This login opened a different library, so save the playlists straight into it
+                    val store = LibraryStore(context)
+                    store.savePlaylists(store.playlists().filterNot { old -> lists.any { it.id == old.id } } + lists)
+                }
                 "Synced ${lists.size} playlists to your Library."
             } catch (e: Exception) {
                 "Sync failed: ${e.message}"
@@ -117,10 +128,11 @@ fun AccountDialog(
         }
     }
 
-    fun signIn() {
+    // Asks Google for access using one particular account
+    fun authorize(accountName: String) {
         val request = AuthorizationRequest.builder().setRequestedScopes(
             listOf("profile", "email", "https://www.googleapis.com/auth/youtube.readonly").map(::Scope)
-        ).build()
+        ).setAccount(Account(accountName, "com.google")).build()
         client.authorize(request)
             .addOnSuccessListener { result ->
                 val pending = result.pendingIntent
@@ -129,6 +141,27 @@ fun AccountDialog(
                 } else load(result.accessToken)
             }
             .addOnFailureListener { status = "Sign-in failed: ${it.message}" }
+    }
+
+    val chooser = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val chosen = result.data?.getStringExtra(AccountManager.KEY_ACCOUNT_NAME)
+        if (chosen != null) authorize(chosen)
+    }
+
+    fun signIn() {
+        val current = prefs.getString("email", null)
+        // Syncing again keeps your Google account; a new login always asks which one
+        if (!current.isNullOrEmpty() && prefs.getString("provider", null) != "email") authorize(current)
+        else chooser.launch(
+            AccountPicker.newChooseAccountIntent(
+                AccountPicker.AccountChooserOptions.Builder()
+                    .setAllowableAccountsTypes(listOf("com.google"))
+                    .setAlwaysShowAccountPicker(true)
+                    .build()
+            )
+        )
     }
 
     val green = Color(0xFF1ED760)

@@ -6,7 +6,7 @@ import org.json.JSONObject
 
 /** Saves the library so it survives closing the app. */
 class LibraryStore(context: Context) {
-    private val prefs = context.getSharedPreferences("library", Context.MODE_PRIVATE)
+    private val prefs = context.getSharedPreferences(libraryName(context), Context.MODE_PRIVATE)
 
     private fun toJson(s: SongItem) = JSONObject()
         .put("title", s.title).put("artist", s.artist).put("url", s.url)

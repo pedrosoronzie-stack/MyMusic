@@ -94,7 +94,7 @@ class MainActivity : ComponentActivity() {
                     modifier = Modifier.fillMaxSize(),
                     color = BgDark
                 ) {
-                    MusicPlayerApp()
+                    PerAccount { MusicPlayerApp() }
                 }
             }
         }

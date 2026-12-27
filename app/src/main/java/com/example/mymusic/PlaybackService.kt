@@ -116,7 +116,7 @@ class PlaybackService : MediaSessionService() {
         } catch (_: Exception) {
         }
         var eqApplied = ""
-        val store = LibraryStore(this)
+        var library = libraryName(this)
         var playedMs = 0L
         var lastTick = SystemClock.elapsedRealtime()
         players = listOf(active, spare)
@@ -160,11 +160,20 @@ class PlaybackService : MediaSessionService() {
         ticker = object : Runnable {
             override fun run() {
                 val now = SystemClock.elapsedRealtime()
+                // Someone logged in or out: stop the other person's music
+                val current = libraryName(this@PlaybackService)
+                if (current != library) {
+                    library = current
+                    playedMs = 0L
+                    clearSpare()
+                    active.stop()
+                    active.clearMediaItems()
+                }
                 // Count real listening time for the weekly stats, saved every 10 seconds
                 if (active.isPlaying && !prefs.getBoolean("private", false)) playedMs += now - lastTick
                 lastTick = now
                 if (playedMs >= 10_000) {
-                    store.addListened(dayOf(System.currentTimeMillis()), playedMs / 1000)
+                    LibraryStore(this@PlaybackService).addListened(dayOf(System.currentTimeMillis()), playedMs / 1000)
                     playedMs %= 1000
                 }
                 val saver = prefs.getBoolean("dataSaver", false)

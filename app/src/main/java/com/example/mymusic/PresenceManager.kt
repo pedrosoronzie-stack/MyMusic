@@ -2,6 +2,7 @@ package com.example.mymusic
 
 import android.content.Context
 import androidx.media3.common.Player
+import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.database.DataSnapshot
 import com.google.firebase.database.DatabaseError
 import com.google.firebase.database.DatabaseReference
@@ -31,9 +32,9 @@ object PresenceManager {
     fun update(context: Context, player: Player) {
         runCatching {
             val account = context.getSharedPreferences("account", 0)
-            val email = account.getString("email", null)?.lowercase().orEmpty()
-            // Firebase keys can't contain . # $ [ ] /
-            val id = email.replace(Regex("""[.#$\[\]/]"""), ",")
+            // The database rules only let a signed-in user write under their own uid
+            val signedIn = FirebaseAuth.getInstance().currentUser
+            val id = signedIn?.uid.orEmpty()
             if (id != userId) stop()
             if (id.isEmpty()) return
 
@@ -41,7 +42,7 @@ object PresenceManager {
             val hidden = settingsPrefs(context).getBoolean("private", false)
             val meta = player.mediaMetadata
             val name = account.getString("customName", null) ?: account.getString("name", null)
-            ?: email.substringBefore('@')
+            ?: signedIn?.email.orEmpty().substringBefore('@')
             val now = mapOf<String, Any>(
                 "name" to name,
                 "isPlaying" to (!hidden && player.isPlaying),

@@ -280,7 +280,7 @@ fun SettingsPage(
             row("Account", "Manage", "Sync playlists", "Bring in your YouTube playlists", onClick = { onOpen("account") })
             row("Account", "Manage", "Log out", "Your library stays saved for next time", onClick = onLogOut)
         } else {
-            row("Account", "Guest mode", "Sign in and sync playlists", "Continue with Google",
+            row("Account", "Guest mode", "Log in or sign up", "Email or Google",
                 onClick = { onOpen("account") })
             row("Account", "Guest mode", "Edit profile", "Name and photo", onClick = { onOpen("edit") })
         }
@@ -302,6 +302,8 @@ fun SettingsPage(
         row("About", "App", "Version", "FreeFy $version")
         row("About", "App", "Check for updates", "From GitHub", onClick = { onOpen("update") })
         row("About", "App", "Check for updates on launch", "Tell me when there's a new version", "autoUpdate")
+        row("About", "App", "Auto-update after 24 hours",
+            "Downloads a waiting update, then asks you to install it", "autoInstall")
     }
     val typed = query
     val shown = when {
@@ -380,7 +382,7 @@ fun WelcomeScreen(recheck: Boolean, onImport: (List<UserPlaylist>) -> Unit) {
     val prefs = remember { settingsPrefs(context) }
     val account = remember { context.getSharedPreferences("account", 0) }
     var show by remember { mutableStateOf(!prefs.getBoolean("welcomed", false) && account.getString("name", null) == null) }
-    var signIn by remember { mutableStateOf(false) }
+    var signUp by remember { mutableStateOf<Boolean?>(null) } // null = closed
     LaunchedEffect(recheck) {
         if (!recheck) show = !prefs.getBoolean("welcomed", false) && account.getString("name", null) == null
     }
@@ -399,19 +401,18 @@ fun WelcomeScreen(recheck: Boolean, onImport: (List<UserPlaylist>) -> Unit) {
             Text("All your songs.\nFree on FreeFy.", Modifier.padding(vertical = 24.dp), color = Color.White,
                 fontSize = 28.sp, lineHeight = 34.sp, fontWeight = FontWeight.ExtraBold, textAlign = TextAlign.Center)
             Spacer(Modifier.weight(1f))
-            Button(onClick = { signIn = true }, Modifier.fillMaxWidth().height(52.dp),
+            Button(onClick = { signUp = true }, Modifier.fillMaxWidth().height(52.dp),
                 colors = ButtonDefaults.buttonColors(green, Color.Black)) {
                 Text("Sign up free", fontWeight = FontWeight.Bold)
             }
-            OutlinedButton(onClick = { signIn = true }, Modifier.fillMaxWidth().padding(top = 12.dp).height(52.dp)) {
+            OutlinedButton(onClick = { signUp = false }, Modifier.fillMaxWidth().padding(top = 12.dp).height(52.dp)) {
                 Text("Log in", color = Color.White, fontWeight = FontWeight.Bold)
             }
             TextButton(onClick = ::done) { Text("Continue as guest", color = Color.Gray) }
             Spacer(Modifier.height(32.dp))
         }
     }
-    if (signIn) AccountDialog(onDismiss = {
-        signIn = false
-        if (account.getString("name", null) != null) done()
-    }, onImport = onImport, onGuest = { signIn = false; done() })
+    signUp?.let { start ->
+        AuthFlow(start, onImport, onGuest = { signUp = null; done() }, onClose = { signUp = null })
+    }
 }

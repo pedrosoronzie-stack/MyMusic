@@ -16,6 +16,9 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import android.app.DownloadManager
+import androidx.activity.ComponentActivity
+import androidx.lifecycle.withResumed
+import java.io.File
 import android.content.*
 import android.net.Uri
 import android.os.Environment
@@ -88,6 +91,8 @@ private suspend fun findUpdate(context: Context): Update? = withContext(Dispatch
 
 private suspend fun install(context: Context, update: Update, onProgress: (Long, Long) -> Unit) {
     val manager = context.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
+    // Remove an earlier copy of this version
+    File(context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS), "FreeFy-${update.tag}.apk").delete()
     val id = manager.enqueue(
         DownloadManager.Request(Uri.parse(update.apk)).setTitle("FreeFy ${update.tag}")
             .setDestinationInExternalFilesDir(context, Environment.DIRECTORY_DOWNLOADS, "FreeFy-${update.tag}.apk")
@@ -105,11 +110,12 @@ private suspend fun install(context: Context, update: Update, onProgress: (Long,
         if (status == DownloadManager.STATUS_FAILED) error("Download failed")
         if (status == DownloadManager.STATUS_SUCCESSFUL) break
     }
-    context.startActivity(
-        Intent(Intent.ACTION_VIEW)
-            .setDataAndType(manager.getUriForDownloadedFile(id), "application/vnd.android.package-archive")
-            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
-    )
+    val installer = Intent(Intent.ACTION_VIEW)
+        .setDataAndType(manager.getUriForDownloadedFile(id), "application/vnd.android.package-archive")
+        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+    val activity = context as? ComponentActivity
+    if (activity != null) activity.lifecycle.withResumed { context.startActivity(installer) }
+    else context.startActivity(installer)
 }
 
 /** manual = true shows "up to date" and errors; the launch check stays silent. */
@@ -195,11 +201,108 @@ fun UpdateDialog(manual: Boolean, onDismiss: () -> Unit) {
     }
 }
 
+private const val DAY = 24 * 60 * 60 * 1000L
+
+// Its own file, so switching accounts doesn't reset it
+private fun updatePrefs(c: Context) = c.getSharedPreferences("updates", Context.MODE_PRIVATE)
+
 @Composable
 fun LaunchUpdateCheck() {
     val context = LocalContext.current
-    var show by remember { mutableStateOf(settingsPrefs(context).getBoolean("autoUpdate", true)) }
+    var show by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) {
+        var asked = false
+        var installed = ""
+        while (true) {
+            val settings = settingsPrefs(context)
+            val notify = settings.getBoolean("autoUpdate", true)
+            val auto = settings.getBoolean("autoInstall", true)
+            try {
+                if (notify || auto) {
+                    val found = findUpdate(context)
+                    val prefs = updatePrefs(context)
+                    if (found == null) prefs.edit().remove("firstSeenUpdateAt").apply()
+                    else {
+                        var since = prefs.getLong("firstSeenUpdateAt", 0L)
+                        if (since == 0L) {
+                            since = System.currentTimeMillis()
+                            prefs.edit().putLong("firstSeenUpdateAt", since).apply()
+                        }
+                        if (auto && System.currentTimeMillis() - since >= DAY) {
+                            // Ask once per version each time the app is opened
+                            if (installed != found.tag) {
+                                show = false
+                                install(context, found) { _, _ -> }
+                                installed = found.tag
+                            }
+                        } else if (notify && !asked) {
+                            asked = true
+                            show = true
+                        }
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // Offline or GitHub is busy: try again later
+            }
+            delay(60 * 60 * 1000L)
+        }
+    }
     if (show) UpdateDialog(manual = false) { show = false }
+    WhatsNewDialog()
+}
+
+private suspend fun releaseNotes(versionName: String): String? = withContext(Dispatchers.IO) {
+    try {
+        val url = LATEST.removeSuffix("/latest") + "?per_page=20"
+        OkHttpClient().newCall(Request.Builder().url(url).build()).execute().use { r ->
+            val releases = org.json.JSONArray(r.body!!.string())
+            (0 until releases.length()).map { releases.getJSONObject(it) }
+                .firstOrNull { it.getString("tag_name").removePrefix("v") == versionName }
+                ?.optString("body")
+                ?.replace("\r", "")
+                ?.replace("**", "")
+                ?.replace(Regex("(?m)^#+\\s*"), "")
+                ?.replace(Regex("(?m)^\\s*[-*]\\s+"), "• ")
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() && it != "null" }
+        }
+    } catch (_: Exception) {
+        null
+    }
+}
+
+/** Shown once after the app has been updated. */
+@Composable
+private fun WhatsNewDialog() {
+    val context = LocalContext.current
+    val info = remember { context.packageManager.getPackageInfo(context.packageName, 0) }
+    @Suppress("DEPRECATION")
+    val code = remember { info.versionCode }
+    var show by remember {
+        val prefs = updatePrefs(context)
+        val last = prefs.getInt("lastSeenVersionCode", 0)
+        // Nothing recorded: tell updated installs, but not brand new ones
+        val updated = if (last == 0) info.firstInstallTime != info.lastUpdateTime else code > last
+        if (!updated) prefs.edit().putInt("lastSeenVersionCode", code).apply()
+        mutableStateOf(updated)
+    }
+    if (!show) return
+    val name = info.versionName.orEmpty()
+    val notes by produceState("• Bug fixes and improvements") { releaseNotes(name)?.let { value = it } }
+    fun close() {
+        updatePrefs(context).edit().putInt("lastSeenVersionCode", code).apply()
+        show = false
+    }
+    AlertDialog(
+        onDismissRequest = ::close,
+        title = { Text("FreeFy just updated to v$name") },
+        text = {
+            Column(Modifier.heightIn(max = 320.dp).verticalScroll(rememberScrollState())) { Text(notes) }
+        },
+        confirmButton = { TextButton(onClick = ::close) { Text("Got it", color = green) } }
+    )
 }
 
 @Composable
@@ -320,12 +423,16 @@ fun ProfileMenu(
     when (val current = page) {
         null -> {}
         "edit" -> EditProfileDialog(back)
-        "account" -> AccountDialog(onDismiss = back, onImport = onImport)
+        "account" -> {
+            val signedIn = remember { context.getSharedPreferences("account", 0).getString("name", null) != null }
+            if (signedIn) AccountDialog(onDismiss = back, onImport = onImport)
+            else AuthFlow(false, onImport, onGuest = back, onClose = back)
+        }
         "update" -> UpdateDialog(manual = true, onDismiss = back)
         "Statistics" -> StatsPage(back)
         "Recents" -> RecentsPage(back) { onPlay(it); onDismiss() }
         else -> SettingsPage(back, { page = it }, onClearSearches, onClearRecent) {
-            context.getSharedPreferences("account", 0).edit().clear().apply()
+            signOut(context)
             settingsPrefs(context).edit().putBoolean("welcomed", false).apply()
             onDismiss()
         }

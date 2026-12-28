@@ -56,8 +56,9 @@ dependencies {
     implementation("androidx.media3:media3-ui-compose-material3:$media3Version")
 
     // Live tester presence
-    implementation(platform("com.google.firebase:firebase-bom:35.3.0"))
+    implementation(platform("com.google.firebase:firebase-bom:34.19.0"))
     implementation("com.google.firebase:firebase-database")
+    implementation("com.google.firebase:firebase-auth")
 
     // Google account sign-in
     implementation("com.google.android.gms:play-services-auth:21.3.0")

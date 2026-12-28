@@ -11,6 +11,13 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.Icons
 import android.app.Activity
 import android.content.Context
+import android.widget.Toast
+import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.auth.GoogleAuthProvider
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.suspendCancellableCoroutine
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -83,11 +90,21 @@ private suspend fun youtubePlaylists(token: String): List<UserPlaylist> {
     }
 }
 
+// Gives Firebase the same Google login, so presence and security rules know who this is
+private suspend fun firebaseGoogle(token: String) = suspendCancellableCoroutine<Unit> { waiting ->
+    FirebaseAuth.getInstance().signInWithCredential(GoogleAuthProvider.getCredential(null, token))
+        .addOnCompleteListener {
+            if (it.isSuccessful) waiting.resume(Unit)
+            else waiting.resumeWithException(it.exception ?: Exception("Unknown error"))
+        }
+}
+
 @Composable
 fun AccountDialog(
     onDismiss: () -> Unit,
     onImport: (List<UserPlaylist>) -> Unit,
-    onGuest: () -> Unit = onDismiss
+    onGuest: () -> Unit = onDismiss,
+    startGoogle: Boolean = false
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -104,9 +121,21 @@ fun AccountDialog(
         scope.launch {
             status = try {
                 val me = get("https://www.googleapis.com/oauth2/v3/userinfo", token)
-                val lists = youtubePlaylists(token)
+                // Someone logged in with email keeps that account and only borrows the playlists
+                val emailUser = prefs.getString("provider", null) == "email"
+                if (!emailUser) firebaseGoogle(token)
+                var syncError: String? = null
+                // Fetch before saving the account: saving rebuilds the app and would stop this
+                val lists = try {
+                    youtubePlaylists(token)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    syncError = e.message
+                    emptyList()
+                }
                 val before = prefs.getString("email", null)
-                if (prefs.getString("provider", null) != "email") {
+                if (!emailUser) {
                     name = me.optString("name", "Google user")
                     email = me.optString("email")
                     photo = me.optString("picture")
@@ -119,9 +148,14 @@ fun AccountDialog(
                     val store = LibraryStore(context)
                     store.savePlaylists(store.playlists().filterNot { old -> lists.any { it.id == old.id } } + lists)
                 }
-                "Synced ${lists.size} playlists to your Library."
+                if (syncError == null) "Synced ${lists.size} playlists to your Library."
+                else "Signed in, but playlists couldn't sync: $syncError".also {
+                    Toast.makeText(context.applicationContext, it, Toast.LENGTH_LONG).show()
+                }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                "Sync failed: ${e.message}"
+                "Google sign-in failed: ${authError(e)}"
             }
         }
     }
@@ -141,14 +175,16 @@ fun AccountDialog(
         val request = AuthorizationRequest.builder().setRequestedScopes(
             listOf("profile", "email", "https://www.googleapis.com/auth/youtube.readonly").map(::Scope)
         ).setAccount(Account(accountName, "com.google")).build()
-        client.authorize(request)
-            .addOnSuccessListener { result ->
-                val pending = result.pendingIntent
-                if (result.hasResolution() && pending != null) {
-                    consent.launch(IntentSenderRequest.Builder(pending.intentSender).build())
-                } else load(result.accessToken)
-            }
-            .addOnFailureListener { status = "Sign-in failed: ${it.message}" }
+        runCatching {
+            client.authorize(request)
+                .addOnSuccessListener { result ->
+                    val pending = result.pendingIntent
+                    if (result.hasResolution() && pending != null) {
+                        consent.launch(IntentSenderRequest.Builder(pending.intentSender).build())
+                    } else load(result.accessToken)
+                }
+                .addOnFailureListener { status = "Sign-in failed: ${it.message}" }
+        }.onFailure { status = "Sign-in failed: ${it.message}" }
     }
 
     val chooser = rememberLauncherForActivityResult(
@@ -162,15 +198,17 @@ fun AccountDialog(
         val current = prefs.getString("email", null)
         // Syncing again keeps your Google account; a new login always asks which one
         if (!current.isNullOrEmpty() && prefs.getString("provider", null) != "email") authorize(current)
-        else chooser.launch(
+        else runCatching { chooser.launch(
             AccountPicker.newChooseAccountIntent(
                 AccountPicker.AccountChooserOptions.Builder()
                     .setAllowableAccountsTypes(listOf("com.google"))
                     .setAlwaysShowAccountPicker(true)
                     .build()
             )
-        )
+        ) }.onFailure { status = "Google sign-in isn't available on this device." }
     }
+
+    LaunchedEffect(Unit) { if (startGoogle && prefs.getString("name", null) == null) signIn() }
 
     val green = Color(0xFF1DB954)
     val pill = Modifier.fillMaxWidth().height(52.dp)
@@ -204,7 +242,7 @@ fun AccountDialog(
                     Text("Sync playlists", fontWeight = FontWeight.Bold)
                 }
                 OutlinedButton(onClick = {
-                    prefs.edit().clear().apply()
+                    signOut(context)
                     name = null; photo = null; status = ""
                 }, pill.padding(top = 4.dp)) { Text("Log out", color = Color.White, fontWeight = FontWeight.Bold) }
             }

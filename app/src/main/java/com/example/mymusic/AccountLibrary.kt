@@ -33,7 +33,7 @@ private fun resetIfAccountChanged(context: Context): String {
     if (last != id) {
         if (last != null) {
             // Keep only what the app needs to remember about itself
-            val keep = setOf("libraryOwner", "welcomed")
+            val keep = setOf("libraryOwner", "welcomed", "autoUpdate", "autoInstall")
             val edit = settings.edit()
             settings.all.keys.filter { it !in keep }.forEach { edit.remove(it) }
             edit.apply()

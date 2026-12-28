@@ -91,6 +91,7 @@ object Downloads {
                 }
                 check(part.renameTo(target))
                 progress.remove(song.url)
+                if (song.durationSeconds > 0) runCatching { LyricsRepo.load(app, song, song.durationSeconds) }
             } catch (_: Exception) {
                 part.delete()
                 progress[song.url] = -1

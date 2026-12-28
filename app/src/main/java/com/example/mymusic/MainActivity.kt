@@ -1,5 +1,7 @@
 package com.example.mymusic
 
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
@@ -1723,6 +1725,10 @@ fun MusicPlayerApp() {
         val isLiked = likedSongs.any { it.url == song.url }
 
         val playerSheet = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        var showLyrics by remember { mutableStateOf(false) }
+        val playerScroll = rememberScrollState()
+        // The player fills the screen, leaving room for just the lyrics title
+        val playerHeight = (androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp - 100).dp
         fun goToArtist() {
             scope.launch { playerSheet.hide() }.invokeOnCompletion {
                 showFullPlayer = false
@@ -1743,254 +1749,273 @@ fun MusicPlayerApp() {
                             colors = listOf(Color(0xFF3A3530), Color(0xFF181615), BgDark)
                         )
                     )
+                    .verticalScroll(playerScroll)
                     .padding(horizontal = 24.dp, vertical = 18.dp)
                     .navigationBarsPadding(),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    IconButton(onClick = {
-                        scope.launch { playerSheet.hide() }.invokeOnCompletion { showFullPlayer = false }
-                    }) {
-                        Icon(
-                            imageVector = Icons.Filled.KeyboardArrowDown,
-                            contentDescription = "Minimize",
-                            tint = Color.White,
-                            modifier = Modifier.size(30.dp)
-                        )
+                Column(Modifier.heightIn(min = playerHeight), horizontalAlignment = Alignment.CenterHorizontally) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        IconButton(onClick = {
+                            scope.launch { playerSheet.hide() }.invokeOnCompletion { showFullPlayer = false }
+                        }) {
+                            Icon(
+                                imageVector = Icons.Filled.KeyboardArrowDown,
+                                contentDescription = "Minimize",
+                                tint = Color.White,
+                                modifier = Modifier.size(30.dp)
+                            )
+                        }
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Text(
+                                text = "PLAYING FROM ${currentTab.label.uppercase()}",
+                                color = MutedText,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                letterSpacing = 1.sp
+                            )
+                            Text(
+                                text = song.artist,
+                                color = Color.White,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.clickable { goToArtist() }
+                            )
+                        }
+                        // Top-right 3-dot icon removed as requested; keeping empty spacer to keep title centered
+                        Spacer(modifier = Modifier.size(48.dp))
                     }
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        Text(
-                            text = "PLAYING FROM ${currentTab.label.uppercase()}",
-                            color = MutedText,
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            letterSpacing = 1.sp
-                        )
-                        Text(
-                            text = song.artist,
-                            color = Color.White,
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.Bold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.clickable { goToArtist() }
-                        )
-                    }
-                    // Top-right 3-dot icon removed as requested; keeping empty spacer to keep title centered
-                    Spacer(modifier = Modifier.size(48.dp))
-                }
 
-                Spacer(modifier = Modifier.height(22.dp))
+                    Spacer(modifier = Modifier.weight(1f))
+                    Spacer(modifier = Modifier.height(22.dp))
 
-                AsyncImage(
-                    model = song.thumbnailUrl,
-                    contentDescription = song.title,
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .aspectRatio(1f)
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(CardDark)
-                )
-
-                Spacer(modifier = Modifier.height(26.dp))
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
                     AsyncImage(
                         model = song.thumbnailUrl,
-                        contentDescription = null,
+                        contentDescription = song.title,
                         contentScale = ContentScale.Crop,
                         modifier = Modifier
-                            .size(46.dp)
-                            .clip(RoundedCornerShape(6.dp))
+                            .fillMaxWidth()
+                            .aspectRatio(1f)
+                            .clip(RoundedCornerShape(14.dp))
                             .background(CardDark)
                     )
-                    Spacer(modifier = Modifier.width(12.dp))
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = song.title,
-                            color = Color.White,
-                            fontSize = 19.sp,
-                            fontWeight = FontWeight.Bold,
-                            maxLines = 1,
-                            modifier = Modifier.basicMarquee(iterations = Int.MAX_VALUE)
-                        )
-                        Text(
-                            text = song.artist,
-                            color = MutedText,
-                            fontSize = 14.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.clickable { goToArtist() }
-                        )
-                    }
-                    IconButton(onClick = { toggleLike(song) }) {
-                        Icon(
-                            imageVector = if (isLiked) Icons.Filled.CheckCircle else Icons.Outlined.AddCircleOutline,
-                            contentDescription = "Save to Liked",
-                            tint = if (isLiked) SpotifyGreen else Color.White,
-                            modifier = Modifier.size(28.dp)
-                        )
-                    }
-                    // 3-dot menu inside full player -> opens Options WITH Per-App Volume Slider!
-                    IconButton(onClick = {
-                        showVolumeInOptions = true
-                        optionsSheetSong = song
-                    }) {
-                        Icon(
-                            imageVector = Icons.Filled.MoreVert,
-                            contentDescription = "Track options",
-                            tint = Color.White,
-                            modifier = Modifier.size(24.dp)
-                        )
-                    }
-                }
 
-                Spacer(modifier = Modifier.height(14.dp))
+                    Spacer(modifier = Modifier.weight(1f))
+                    Spacer(modifier = Modifier.height(26.dp))
 
-                val sliderMax = durationMs.coerceAtLeast(1L).toFloat()
-                Slider(
-                    value = currentPositionMs.coerceIn(0L, durationMs.coerceAtLeast(1L)).toFloat(),
-                    onValueChange = { newPos ->
-                        currentPositionMs = newPos.toLong()
-                        mediaController?.seekTo(newPos.toLong())
-                    },
-                    valueRange = 0f..sliderMax,
-                    colors = SliderDefaults.colors(
-                        thumbColor = Color.White,
-                        activeTrackColor = Color.White,
-                        inactiveTrackColor = Color(0xFF555555)
-                    ),
-                    modifier = Modifier.fillMaxWidth()
-                )
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Text(formatDuration(currentPositionMs / 1000L), color = MutedText, fontSize = 12.sp)
-                    Text(formatDuration(durationMs / 1000L), color = MutedText, fontSize = 12.sp)
-                }
-
-                Spacer(modifier = Modifier.height(10.dp))
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceEvenly,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    IconButton(onClick = { isShuffle = !isShuffle }) {
-                        Icon(
-                            imageVector = Icons.Filled.Shuffle,
-                            contentDescription = "Shuffle",
-                            tint = if (isShuffle) SpotifyGreen else Color.White
-                        )
-                    }
-                    IconButton(onClick = { playPrevious() }) {
-                        Icon(
-                            imageVector = Icons.Filled.SkipPrevious,
-                            contentDescription = "Previous",
-                            tint = Color.White,
-                            modifier = Modifier.size(38.dp)
-                        )
-                    }
-                    IconButton(
-                        onClick = {
-                            mediaController?.let {
-                                if (it.isPlaying) it.pause() else { it.prepare(); it.play() }
-                            }
-                        },
-                        modifier = Modifier
-                            .size(66.dp)
-                            .clip(CircleShape)
-                            .background(Color.White)
-                    ) {
-                        if (isLoadingStream) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(28.dp),
-                                color = Color.Black,
-                                strokeWidth = 3.dp
-                            )
-                        } else {
-                            Icon(
-                                imageVector = if (isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
-                                contentDescription = if (isPlaying) "Pause" else "Play",
-                                tint = Color.Black,
-                                modifier = Modifier.size(38.dp)
-                            )
-                        }
-                    }
-                    IconButton(onClick = { playNext() }) {
-                        Icon(
-                            imageVector = Icons.Filled.SkipNext,
-                            contentDescription = "Next",
-                            tint = Color.White,
-                            modifier = Modifier.size(38.dp)
-                        )
-                    }
-                    IconButton(onClick = { isRepeat = !isRepeat }) {
-                        Icon(
-                            imageVector = Icons.Filled.Repeat,
-                            contentDescription = "Repeat",
-                            tint = if (isRepeat) SpotifyGreen else Color.White
-                        )
-                    }
-                }
-
-                Spacer(modifier = Modifier.height(10.dp))
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
                     Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.weight(1f)
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Icon(
-                            imageVector = if (isHeadphoneConnected) Icons.Filled.Headphones else Icons.Filled.Speaker,
-                            contentDescription = "Audio Device",
-                            tint = if (isHeadphoneConnected) SpotifyGreen else MutedText,
-                            modifier = Modifier.size(20.dp)
+                        AsyncImage(
+                            model = song.thumbnailUrl,
+                            contentDescription = null,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier
+                                .size(46.dp)
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(CardDark)
                         )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(
-                            text = audioDeviceName,
-                            color = if (isHeadphoneConnected) SpotifyGreen else MutedText,
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.Medium,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        IconButton(onClick = { shareSong(song) }) {
-                            Icon(
-                                imageVector = Icons.Filled.Share,
-                                contentDescription = "Share",
-                                tint = MutedText,
-                                modifier = Modifier.size(22.dp)
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = song.title,
+                                color = Color.White,
+                                fontSize = 19.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                modifier = Modifier.basicMarquee(iterations = Int.MAX_VALUE)
+                            )
+                            Text(
+                                text = song.artist,
+                                color = MutedText,
+                                fontSize = 14.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.clickable { goToArtist() }
                             )
                         }
-                        IconButton(onClick = { showQueueSheet = true }) {
+                        IconButton(onClick = { toggleLike(song) }) {
                             Icon(
-                                imageVector = Icons.AutoMirrored.Filled.QueueMusic,
-                                contentDescription = "Queue",
-                                tint = MutedText,
+                                imageVector = if (isLiked) Icons.Filled.CheckCircle else Icons.Outlined.AddCircleOutline,
+                                contentDescription = "Save to Liked",
+                                tint = if (isLiked) SpotifyGreen else Color.White,
+                                modifier = Modifier.size(28.dp)
+                            )
+                        }
+                        // 3-dot menu inside full player -> opens Options WITH Per-App Volume Slider!
+                        IconButton(onClick = {
+                            showVolumeInOptions = true
+                            optionsSheetSong = song
+                        }) {
+                            Icon(
+                                imageVector = Icons.Filled.MoreVert,
+                                contentDescription = "Track options",
+                                tint = Color.White,
                                 modifier = Modifier.size(24.dp)
                             )
                         }
                     }
+
+                    Spacer(modifier = Modifier.height(14.dp))
+
+                    val sliderMax = durationMs.coerceAtLeast(1L).toFloat()
+                    Slider(
+                        value = currentPositionMs.coerceIn(0L, durationMs.coerceAtLeast(1L)).toFloat(),
+                        onValueChange = { newPos ->
+                            currentPositionMs = newPos.toLong()
+                            mediaController?.seekTo(newPos.toLong())
+                        },
+                        valueRange = 0f..sliderMax,
+                        colors = SliderDefaults.colors(
+                            thumbColor = Color.White,
+                            activeTrackColor = Color.White,
+                            inactiveTrackColor = Color(0xFF555555)
+                        ),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(formatDuration(currentPositionMs / 1000L), color = MutedText, fontSize = 12.sp)
+                        Text(formatDuration(durationMs / 1000L), color = MutedText, fontSize = 12.sp)
+                    }
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceEvenly,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        IconButton(onClick = { isShuffle = !isShuffle }) {
+                            Icon(
+                                imageVector = Icons.Filled.Shuffle,
+                                contentDescription = "Shuffle",
+                                tint = if (isShuffle) SpotifyGreen else Color.White
+                            )
+                        }
+                        IconButton(onClick = { playPrevious() }) {
+                            Icon(
+                                imageVector = Icons.Filled.SkipPrevious,
+                                contentDescription = "Previous",
+                                tint = Color.White,
+                                modifier = Modifier.size(38.dp)
+                            )
+                        }
+                        IconButton(
+                            onClick = {
+                                mediaController?.let {
+                                    if (it.isPlaying) it.pause() else { it.prepare(); it.play() }
+                                }
+                            },
+                            modifier = Modifier
+                                .size(66.dp)
+                                .clip(CircleShape)
+                                .background(Color.White)
+                        ) {
+                            if (isLoadingStream) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(28.dp),
+                                    color = Color.Black,
+                                    strokeWidth = 3.dp
+                                )
+                            } else {
+                                Icon(
+                                    imageVector = if (isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
+                                    contentDescription = if (isPlaying) "Pause" else "Play",
+                                    tint = Color.Black,
+                                    modifier = Modifier.size(38.dp)
+                                )
+                            }
+                        }
+                        IconButton(onClick = { playNext() }) {
+                            Icon(
+                                imageVector = Icons.Filled.SkipNext,
+                                contentDescription = "Next",
+                                tint = Color.White,
+                                modifier = Modifier.size(38.dp)
+                            )
+                        }
+                        IconButton(onClick = { isRepeat = !isRepeat }) {
+                            Icon(
+                                imageVector = Icons.Filled.Repeat,
+                                contentDescription = "Repeat",
+                                tint = if (isRepeat) SpotifyGreen else Color.White
+                            )
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(
+                                imageVector = if (isHeadphoneConnected) Icons.Filled.Headphones else Icons.Filled.Speaker,
+                                contentDescription = "Audio Device",
+                                tint = if (isHeadphoneConnected) SpotifyGreen else MutedText,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = audioDeviceName,
+                                color = if (isHeadphoneConnected) SpotifyGreen else MutedText,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            IconButton(onClick = { shareSong(song) }) {
+                                Icon(
+                                    imageVector = Icons.Filled.Share,
+                                    contentDescription = "Share",
+                                    tint = MutedText,
+                                    modifier = Modifier.size(22.dp)
+                                )
+                            }
+                            IconButton(onClick = { showQueueSheet = true }) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Filled.QueueMusic,
+                                    contentDescription = "Queue",
+                                    tint = MutedText,
+                                    modifier = Modifier.size(24.dp)
+                                )
+                            }
+                        }
+                    }
                 }
+                LyricsCard(
+                    song = song,
+                    durationMs = durationMs,
+                    position = { mediaController?.currentPosition ?: 0L },
+                    onSeek = { mediaController?.seekTo(it) },
+                    full = showLyrics,
+                    onFull = { showLyrics = it },
+                    onReveal = { scope.launch { playerScroll.animateScrollTo(playerScroll.maxValue) } },
+                    isPlaying = isPlaying,
+                    onTogglePlay = {
+                        mediaController?.let { if (it.isPlaying) it.pause() else { it.prepare(); it.play() } }
+                    },
+                    onShare = { shareSong(song) }
+                )
             }
         }
     }

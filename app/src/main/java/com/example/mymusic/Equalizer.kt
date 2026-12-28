@@ -53,7 +53,7 @@ fun EqualizerDialog(onDismiss: () -> Unit) {
                                 OutlinedButton(
                                     onClick = { save(bands.map { curve(it).coerceIn(-limit, limit) }, true) },
                                     modifier = Modifier.weight(1f)
-                                ) { Text(label, color = Color(0xFF1ED760)) }
+                                ) { Text(label, color = Color(0xFF1DB954)) }
                             }
                         }
                     }

@@ -38,7 +38,7 @@ import okhttp3.Request
 import org.json.JSONObject
 
 private const val LATEST = "https://api.github.com/repos/pedrosoronzie-stack/MyMusic/releases/latest"
-private val green = Color(0xFF1ED760)
+private val green = Color(0xFF1DB954)
 
 fun settingsPrefs(c: Context): SharedPreferences = c.getSharedPreferences("settings", Context.MODE_PRIVATE)
 private fun version(c: Context) = c.packageManager.getPackageInfo(c.packageName, 0).versionName ?: "0"

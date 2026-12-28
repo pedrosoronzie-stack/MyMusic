@@ -28,7 +28,7 @@ fun EmailAuthScreen(signUp: Boolean, onBack: () -> Unit, onGoogle: () -> Unit, o
     val names = remember { context.getSharedPreferences("profiles", 0) }
     var name by remember { mutableStateOf("") }
     var email by remember { mutableStateOf("") }
-    val green = Color(0xFF1ED760)
+    val green = Color(0xFF1DB954)
     val address = email.trim().lowercase()
     val valid = Patterns.EMAIL_ADDRESS.matcher(address).matches()
 

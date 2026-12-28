@@ -164,7 +164,7 @@ fun CollectionScreen(
     val scope = rememberCoroutineScope()
     val top = rememberCoverColor(songs.firstOrNull()?.thumbnailUrl)
 
-    LazyColumn(Modifier.fillMaxSize(), list, contentPadding = PaddingValues(bottom = 160.dp)) {
+    LazyColumn(Modifier.fillMaxSize(), list, contentPadding = PaddingValues(bottom = 16.dp)) {
         item {
             Column(Modifier.background(Brush.verticalGradient(listOf(top, Color(0xFF121212))))
                 .fillMaxWidth().padding(16.dp)) {
@@ -177,18 +177,18 @@ fun CollectionScreen(
                 Row(Modifier.fillMaxWidth().padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                     IconButton(onClick = onDownloadAll) {
                         Icon(Icons.Filled.ArrowCircleDown, "Download all",
-                            tint = if (songs.isNotEmpty() && songs.all { saved(it) }) Color(0xFF1ED760) else Color.LightGray)
+                            tint = if (songs.isNotEmpty() && songs.all { saved(it) }) Color(0xFF1DB954) else Color.LightGray)
                     }
                     Spacer(Modifier.weight(1f))
                     IconButton(onClick = onShuffle, enabled = songs.isNotEmpty()) {
-                        Icon(Icons.Filled.Shuffle, "Shuffle play", tint = Color(0xFF1ED760))
+                        Icon(Icons.Filled.Shuffle, "Shuffle play", tint = Color(0xFF1DB954))
                     }
                     IconButton(
                         onClick = { if (index >= 0) onTogglePlay() else shown.firstOrNull()?.let { onPlay(it, shown) } },
                         modifier = Modifier.size(56.dp)
                     ) {
                         Icon(if (playingHere) Icons.Filled.PauseCircle else Icons.Filled.PlayCircle, "Play",
-                            Modifier.size(56.dp), tint = Color(0xFF1ED760))
+                            Modifier.size(56.dp), tint = Color(0xFF1DB954))
                     }
                 }
                 if (selecting) Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {

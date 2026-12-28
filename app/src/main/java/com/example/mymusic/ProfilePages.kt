@@ -36,7 +36,7 @@ import java.util.TimeZone
 
 private val bg = Color(0xFF121212)
 private val tile = Color(0xFF242424)
-private val green = Color(0xFF1ED760)
+private val green = Color(0xFF1DB954)
 
 // Days since 1970 in the phone's time zone
 fun dayOf(ms: Long) = (ms + TimeZone.getDefault().getOffset(ms)) / 86_400_000

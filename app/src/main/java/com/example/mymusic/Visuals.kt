@@ -36,7 +36,7 @@ fun NowBars() {
                 0.25f, 1f, infiniteRepeatable(tween(time), RepeatMode.Reverse), label = "bar"
             )
             Box(Modifier.width(3.dp).fillMaxHeight(if (NowPlaying.playing) level else 0.35f)
-                .background(Color(0xFF1ED760)))
+                .background(Color(0xFF1DB954)))
         }
     }
 }

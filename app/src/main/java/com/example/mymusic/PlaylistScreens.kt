@@ -35,7 +35,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil3.compose.AsyncImage
 
-private val green = Color(0xFF1ED760)
+private val green = Color(0xFF1DB954)
 
 /** 2x2 collage of the songs inside, or one cover for small playlists. */
 @Composable
@@ -127,7 +127,7 @@ fun PlaylistDetail(
         }
     }
 
-    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 160.dp)) {
+    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 16.dp)) {
         item {
             Column(Modifier.background(Brush.verticalGradient(listOf(rememberCoverColor(playlist.cover ?: playlist.songs.firstOrNull()?.thumbnailUrl), Color(0xFF121212))))
                 .padding(16.dp)) {

@@ -1,8 +1,24 @@
 package com.example.mymusic
 
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import java.util.Calendar
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.first
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
@@ -21,7 +37,7 @@ private suspend fun safeSearch(query: String): List<SongItem> = try {
     emptyList()
 }
 
-/** Uploads from the last year, based on the artists played recently. */
+/** Unheard songs from the artists played recently. */
 suspend fun newMusicForYou(
     recent: List<SongItem>,
     plays: Map<String, Pair<SongItem, Int>>
@@ -34,10 +50,9 @@ suspend fun newMusicForYou(
         .map { "$it new song $year" }.toMutableList()
     if (recent.any { it.title.contains("phonk", ignoreCase = true) }) queries += "new phonk song $year"
     queries += "lagu indonesia terbaru $year"
-    val cutoff = System.currentTimeMillis() - TimeUnit.DAYS.toMillis(365)
     val heard = recent.map { it.url }.toSet()
     val results = queries.map { q ->
-        async { safeSearch(q).filter { it.isSingle() && it.uploadedAt > cutoff && it.url !in heard }.take(4) }
+        async { safeSearch(q).filter { it.isSingle() && it.url !in heard }.take(4) }
     }.awaitAll()
     // Take turns, so one artist doesn't fill the row
     (0 until 4).flatMap { i -> results.mapNotNull { it.getOrNull(i) } }.distinctBy { it.url }
@@ -74,17 +89,9 @@ suspend fun currentCharts(): List<SongItem> = coroutineScope {
         }.awaitAll().filterNotNull()
 }
 
-private suspend fun safeSongs(query: String): List<SongItem> = try {
-    YouTubeMusicClient.songs(query).filter { it.isSingle() }
-} catch (e: CancellationException) {
-    throw e
-} catch (_: Exception) {
-    emptyList()
-}
-
 // Runs the searches together, then takes one from each in turn
 private suspend fun mix(queries: List<String>): List<SongItem> = coroutineScope {
-    val results = queries.map { q -> async { safeSongs(q) } }.awaitAll()
+    val results = queries.map { q -> async { safeSearch(q).filter { it.isSingle() } } }.awaitAll()
     (0 until 10).flatMap { i -> results.mapNotNull { it.getOrNull(i) } }.distinctBy { it.url }
 }
 
@@ -116,3 +123,101 @@ fun tasteQueries(recent: List<SongItem>, plays: Map<String, Pair<SongItem, Int>>
 }
 
 suspend fun tasteMix(queries: List<String>): List<SongItem> = mix(queries)
+
+// Most popular kinds of search first, deeper cuts later
+private val trendingSearches = listOf<(String) -> String>(
+    { "$it trending $year" }, { "$it hits" }, { "popular $it" }, { "top $it" },
+    { "viral $it" }, { "new $it $year" }, { "best $it" }, { "$it ${year - 1}" },
+    { "$it ${year - 2}" }, { "$it official video" }, { "$it lyrics" },
+    { "classic $it" }, { "underrated $it" }
+)
+
+/** A growing list of songs for some genres. Each [loadMore] reads a few more result pages. */
+class TrendingSongs(genres: List<String>) {
+    var songs by mutableStateOf(emptyList<SongItem>())
+        private set
+    var finished by mutableStateOf(false)
+        private set
+
+    private val pages = ArrayDeque(trendingSearches.flatMap { search ->
+        genres.map { YouTubeMusicClient.SongPages(search(it)) }
+    })
+    private val seen = mutableSetOf<String>()
+
+    suspend fun loadMore() {
+        val batch = pages.take(4)
+        val found = coroutineScope {
+            batch.map { page ->
+                async {
+                    try {
+                        page.more()
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        null // this search is dropped
+                    }
+                }
+            }.awaitAll()
+        }
+        batch.indices.forEach { i ->
+            val page = pages.removeFirst()
+            if (found[i] != null && !page.finished) pages.addLast(page)
+        }
+        val lists = found.filterNotNull()
+        val longest = lists.maxOfOrNull { it.size } ?: 0
+        songs = songs + (0 until longest).flatMap { i -> lists.mapNotNull { it.getOrNull(i) } }
+            .filter { seen.add(it.url) }
+        finished = pages.isEmpty()
+    }
+}
+
+/** The first batch, for the Top section on Home. */
+suspend fun topOfGenres(genres: List<String>): List<SongItem> =
+    TrendingSongs(genres).also { it.loadMore() }.songs
+
+// Kept while the app is open, so coming back doesn't search again
+private val trendingCache = mutableMapOf<List<String>, TrendingSongs>()
+
+/** Popular songs for the picked genres. More load as you scroll down. */
+@Composable
+fun TopSongsScreen(
+    title: String,
+    genres: List<String>,
+    onBack: () -> Unit,
+    row: @Composable (SongItem, List<SongItem>) -> Unit
+) {
+    // A list that came back empty (no connection) is tried again
+    val list = remember(genres) {
+        trendingCache[genres]?.takeUnless { it.finished && it.songs.isEmpty() }
+            ?: TrendingSongs(genres).also { trendingCache[genres] = it }
+    }
+    val scroll = rememberLazyListState()
+    BackHandler(onBack = onBack)
+
+    LaunchedEffect(list) {
+        while (!list.finished) {
+            snapshotFlow {
+                list.songs.size < 50 ||
+                        (scroll.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0) >= list.songs.size - 15
+            }.first { it }
+            list.loadMore()
+        }
+    }
+
+    Column(Modifier.fillMaxSize().padding(horizontal = 12.dp)) {
+        Row(Modifier.fillMaxWidth().padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+            IconButton(onClick = onBack) {
+                Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back", tint = Color.White)
+            }
+            Column(Modifier.padding(start = 4.dp)) {
+                Text(title, color = Color.White, fontSize = 22.sp, fontWeight = FontWeight.Bold)
+                Text("${list.songs.size} songs", color = Color.Gray, fontSize = 12.sp)
+            }
+        }
+        if (list.finished && list.songs.isEmpty()) Text("No results", Modifier.padding(16.dp), color = Color.Gray)
+        LazyColumn(Modifier.weight(1f), state = scroll, contentPadding = PaddingValues(vertical = 8.dp)) {
+            items(list.songs, key = { it.url }) { row(it, list.songs) }
+            if (!list.finished) item { LinearProgressIndicator(Modifier.fillMaxWidth().padding(16.dp)) }
+        }
+    }
+}

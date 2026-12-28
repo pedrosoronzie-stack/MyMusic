@@ -58,8 +58,16 @@ private suspend fun youtubePlaylists(token: String): List<UserPlaylist> {
     val api = "https://www.googleapis.com/youtube/v3"
     return get("$api/playlists?part=snippet&mine=true&maxResults=25", token).items().map { list ->
         val id = list.getString("id")
-        val songs = get("$api/playlistItems?part=snippet&maxResults=50&playlistId=$id", token)
-            .items().mapNotNull { item ->
+        val entries = get("$api/playlistItems?part=snippet&maxResults=50&playlistId=$id", token).items()
+        // playlistItems can't filter by category, so ask videos.list which of these are Music (10)
+        val ids = entries.map { it.getJSONObject("snippet").getJSONObject("resourceId").optString("videoId") }
+        val music = if (ids.isEmpty()) emptySet() else
+            get("$api/videos?part=snippet&id=${ids.joinToString(",")}", token).items()
+                .filter { it.getJSONObject("snippet").optString("categoryId") == "10" }
+                .map { it.getString("id") }.toSet()
+        val songs = entries
+            .filter { it.getJSONObject("snippet").getJSONObject("resourceId").optString("videoId") in music }
+            .mapNotNull { item ->
                 val s = item.getJSONObject("snippet")
                 val channel = s.optString("videoOwnerChannelTitle")
                 if (channel.isEmpty()) return@mapNotNull null // deleted or private
@@ -164,7 +172,7 @@ fun AccountDialog(
         )
     }
 
-    val green = Color(0xFF1ED760)
+    val green = Color(0xFF1DB954)
     val pill = Modifier.fillMaxWidth().height(52.dp)
     Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         Column(

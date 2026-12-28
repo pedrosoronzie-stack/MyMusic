@@ -22,16 +22,39 @@ fun libraryName(context: Context): String {
     }
 }
 
-/** Rebuilds the app with the right library whenever someone logs in or out. */
+private fun accountId(context: Context) =
+    context.getSharedPreferences("account", 0).getString("email", null)?.lowercase().orEmpty()
+
+/** Puts every setting back to its default when a different account takes over. */
+private fun resetIfAccountChanged(context: Context): String {
+    val id = accountId(context)
+    val settings = settingsPrefs(context)
+    val last = settings.getString("lastAccount", null)
+    if (last != id) {
+        if (last != null) {
+            // Keep only what the app needs to remember about itself
+            val keep = setOf("libraryOwner", "welcomed")
+            val edit = settings.edit()
+            settings.all.keys.filter { it !in keep }.forEach { edit.remove(it) }
+            edit.apply()
+        }
+        settings.edit().putString("lastAccount", id).apply()
+    }
+    return id
+}
+
+/** Rebuilds the app with the right library and settings whenever someone logs in or out. */
 @Composable
 fun PerAccount(content: @Composable () -> Unit) {
     val context = LocalContext.current
-    var library by remember { mutableStateOf(libraryName(context)) }
+    var current by remember { mutableStateOf(resetIfAccountChanged(context)) }
     DisposableEffect(Unit) {
         val account = context.getSharedPreferences("account", 0)
-        val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, _ -> library = libraryName(context) }
+        val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, _ ->
+            current = resetIfAccountChanged(context)
+        }
         account.registerOnSharedPreferenceChangeListener(listener)
         onDispose { account.unregisterOnSharedPreferenceChangeListener(listener) }
     }
-    key(library) { content() }
+    key(current) { content() }
 }

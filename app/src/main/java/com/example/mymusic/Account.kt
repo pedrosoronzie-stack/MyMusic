@@ -97,7 +97,7 @@ fun AccountDialog(
             status = try {
                 val me = get("https://www.googleapis.com/oauth2/v3/userinfo", token)
                 val lists = youtubePlaylists(token)
-                val before = libraryName(context)
+                val before = prefs.getString("email", null)
                 if (prefs.getString("provider", null) != "email") {
                     name = me.optString("name", "Google user")
                     email = me.optString("email")
@@ -105,9 +105,9 @@ fun AccountDialog(
                     prefs.edit().putString("name", name).putString("email", email)
                         .putString("photo", photo).apply()
                 }
-                if (libraryName(context) == before) onImport(lists)
+                if (prefs.getString("email", null) == before) onImport(lists)
                 else {
-                    // This login opened a different library, so save the playlists straight into it
+                    // The account changed, so save the playlists straight into its library
                     val store = LibraryStore(context)
                     store.savePlaylists(store.playlists().filterNot { old -> lists.any { it.id == old.id } } + lists)
                 }

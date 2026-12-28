@@ -1,5 +1,7 @@
 package com.example.mymusic
 
+import kotlin.math.roundToInt
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -180,15 +182,71 @@ private fun Line(icon: ImageVector?, title: String, detail: String, onClick: () 
     }
 }
 
+private class Item(
+    val section: String, val group: String, val title: String, val subtitle: String,
+    val key: String? = null, val default: Boolean = true, val enabled: Boolean = true,
+    val onClick: (() -> Unit)? = null
+)
+
 @Composable
-private fun Toggle(title: String, key: String) {
+private fun SettingRow(item: Item) {
     val prefs = settingsPrefs(LocalContext.current)
-    var on by remember { mutableStateOf(prefs.getBoolean(key, true)) }
-    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        Text(title, Modifier.weight(1f), color = Color.White)
-        Switch(on, { on = it; prefs.edit().putBoolean(key, it).apply() })
+    var on by remember(item.title) { mutableStateOf(item.key != null && prefs.getBoolean(item.key, item.default)) }
+    fun flip() {
+        on = !on
+        prefs.edit().putBoolean(item.key ?: return, on).apply()
+    }
+    Row(
+        Modifier.fillMaxWidth()
+            .clickable(enabled = item.enabled && (item.key != null || item.onClick != null)) {
+                if (item.key != null) flip() else item.onClick?.invoke()
+            }.padding(horizontal = 14.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(Modifier.weight(1f).padding(end = 12.dp)) {
+            Text(item.title, color = if (item.enabled) Color.White else Color.Gray, fontSize = 16.sp)
+            Text(item.subtitle, color = Color.Gray, fontSize = 13.sp)
+        }
+        if (item.key != null) Switch(on, { flip() }, enabled = item.enabled, colors = SwitchDefaults.colors(
+            checkedTrackColor = green, checkedThumbColor = Color.White,
+            uncheckedTrackColor = Color(0xFF535353), uncheckedThumbColor = Color.White,
+            uncheckedBorderColor = Color.Transparent
+        ))
     }
 }
+
+@Composable
+private fun CrossfadeSlider() {
+    val prefs = settingsPrefs(LocalContext.current)
+    var seconds by remember {
+        mutableFloatStateOf(prefs.getInt("crossSec", if (prefs.getBoolean("fade", true)) 5 else 0).toFloat())
+    }
+    Column(Modifier.padding(horizontal = 14.dp, vertical = 12.dp)) {
+        Row {
+            Text("Crossfade", Modifier.weight(1f), color = Color.White, fontSize = 16.sp)
+            Text(if (seconds.toInt() == 0) "Off" else "${seconds.toInt()}s", color = green)
+        }
+        Text("Blend the end of one song into the next", color = Color.Gray, fontSize = 13.sp)
+        Slider(
+            value = seconds,
+            onValueChange = {
+                seconds = it.roundToInt().toFloat()
+                prefs.edit().putInt("crossSec", seconds.toInt()).apply()
+            },
+            valueRange = 0f..12f,
+            colors = SliderDefaults.colors(thumbColor = Color.White, activeTrackColor = green,
+                inactiveTrackColor = Color(0xFF535353))
+        )
+        Row {
+            Text("0s", Modifier.weight(1f), color = Color.Gray, fontSize = 12.sp)
+            Text("12s", color = Color.Gray, fontSize = 12.sp)
+        }
+    }
+}
+
+@Composable
+private fun Group(content: @Composable ColumnScope.() -> Unit) =
+    Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(Color(0xFF1E1E1E)), content = content)
 
 @Composable
 fun SettingsPage(
@@ -200,49 +258,112 @@ fun SettingsPage(
 ) {
     val context = LocalContext.current
     var section by remember { mutableStateOf("") }
+    var query by remember { mutableStateOf<String?>(null) } // null = search closed
     var equalizer by remember { mutableStateOf(false) }
     var note by remember { mutableStateOf("") }
-    Page(section.ifEmpty { "Settings" }, { if (section.isEmpty()) onBack() else { section = ""; note = "" } }) {
-        LazyColumn(contentPadding = PaddingValues(16.dp)) {
-            item {
-                when (section) {
-                    "" -> {
+
+    val account = context.getSharedPreferences("account", 0)
+    val email = account.getString("email", null)
+    val username = account.getString("customName", null) ?: account.getString("name", null)
+    val signedIn = !email.isNullOrEmpty()
+    val version = context.packageManager.getPackageInfo(context.packageName, 0).versionName
+
+    val items = buildList {
+        fun row(s: String, g: String, t: String, sub: String, key: String? = null, def: Boolean = true,
+                enabled: Boolean = true, onClick: (() -> Unit)? = null) =
+            add(Item(s, g, t, sub, key, def, enabled, onClick))
+        if (signedIn) {
+            row("Account", "Account details", "Username", username.orEmpty())
+            row("Account", "Account details", "Email address", email.orEmpty())
+            row("Account", "Manage", "Edit profile", "Name and photo", onClick = { onOpen("edit") })
+            row("Account", "Manage", "Sync playlists", "Bring in your YouTube playlists", onClick = { onOpen("account") })
+            row("Account", "Manage", "Log out", "Your library stays saved for next time", onClick = onLogOut)
+        } else {
+            row("Account", "Guest mode", "Sign in and sync playlists", "Continue with Google",
+                onClick = { onOpen("account") })
+            row("Account", "Guest mode", "Edit profile", "Name and photo", onClick = { onOpen("edit") })
+        }
+        row("Playback", "Track transitions", "Gapless playback",
+            "No pause between songs when crossfade is off", "gapless")
+        row("Playback", "Listening controls", "Autoplay", "Play similar songs when your queue ends", "autoplay")
+        row("Playback", "Listening controls", "Mono audio", "Left and right speakers play the same audio", "mono", false)
+        row("Playback", "Listening controls", "Device broadcast status",
+            "Let other apps see what you're playing", "broadcast", false)
+        row("Playback", "Listening controls", "Equalizer", "Bass, vocal, treble", onClick = { equalizer = true })
+        row("Playback", "Video controls", "Larger video in Now Playing Bar", "Coming with music videos",
+            "bigVideo", false, false)
+        row("Playback", "Video controls", "Picture in picture", "Coming with music videos", "pip", false, false)
+        row("Privacy", "History", "Clear search history", "Removes your recent searches",
+            onClick = { onClearSearches(); note = "Search history cleared" })
+        row("Privacy", "History", "Clear recently played", "Also clears Recents and weekly top songs",
+            onClick = { onClearRecent(); LibraryStore(context).clearHistory(); note = "Recently played cleared" })
+        row("About", "App", "Version", "FreeFy $version")
+        row("About", "App", "Check for updates", "From GitHub", onClick = { onOpen("update") })
+        row("About", "App", "Check for updates on launch", "Tell me when there's a new version", "autoUpdate")
+    }
+    val typed = query
+    val shown = when {
+        !typed.isNullOrBlank() -> items.filter { "${it.title} ${it.subtitle} ${it.group}".contains(typed, true) }
+        else -> items.filter { it.section == section }
+    }
+
+    Dialog(onDismissRequest = onBack, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        fun back() {
+            when {
+                query != null -> query = null
+                section.isNotEmpty() -> { section = ""; note = "" }
+                else -> onBack()
+            }
+        }
+        BackHandler { back() }
+        Column(Modifier.fillMaxSize().background(bg).statusBarsPadding()) {
+            Row(Modifier.fillMaxWidth().padding(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                IconButton(onClick = { back() }) {
+                    Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back", tint = Color.White)
+                }
+                if (typed != null) OutlinedTextField(typed, { query = it }, Modifier.weight(1f),
+                    placeholder = { Text("Search settings") }, singleLine = true,
+                    colors = OutlinedTextFieldDefaults.colors(focusedTextColor = Color.White, focusedBorderColor = green))
+                else Text(section.ifEmpty { "Settings" }, Modifier.weight(1f), color = Color.White,
+                    fontWeight = FontWeight.Bold, textAlign = TextAlign.Center)
+                IconButton(onClick = { query = if (query == null) "" else null }) {
+                    Icon(if (typed == null) Icons.Filled.Search else Icons.Filled.Close, "Search", tint = Color.White)
+                }
+            }
+            LazyColumn(contentPadding = PaddingValues(16.dp)) {
+                item {
+                    if (section.isEmpty() && typed.isNullOrBlank()) {
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             ToggleTile(Icons.Filled.DataUsage, "Data saver", "dataSaver", Modifier.weight(1f))
                             ToggleTile(Icons.Filled.VisibilityOff, "Private session", "private", Modifier.weight(1f))
                         }
                         Spacer(Modifier.height(16.dp))
-                        Line(Icons.Filled.AccountCircle, "Account", "Account • Edit profile") { section = "Account" }
-                        Line(Icons.Filled.VolumeUp, "Playback", "Crossfade • Autoplay • Equalizer") { section = "Playback" }
+                        Line(Icons.Filled.AccountCircle, "Account", if (signedIn) email.orEmpty() else "Guest mode") {
+                            section = "Account"
+                        }
+                        Line(Icons.Filled.VolumeUp, "Playback", "Crossfade • Gapless • Autoplay") { section = "Playback" }
                         Line(Icons.Filled.Lock, "Privacy", "Search history • Recently played") { section = "Privacy" }
                         Line(Icons.Filled.Info, "About", "Version • Updates") { section = "About" }
                     }
-                    "Account" -> {
-                        Line(null, "Account", "Sign in and sync playlists") { onOpen("account") }
-                        Line(null, "Edit profile", "Name and photo") { onOpen("edit") }
-                        Line(null, "Log out", "Removes your Google profile from this app", onLogOut)
+                    val showSlider = if (typed.isNullOrBlank()) section == "Playback"
+                    else "crossfade track transitions".contains(typed, true)
+                    if (showSlider) {
+                        Heading("Track transitions")
+                        Group { CrossfadeSlider() }
+                        Spacer(Modifier.height(8.dp))
                     }
-                    "Playback" -> {
-                        Toggle("Crossfade between songs", "fade")
-                        Toggle("Autoplay similar songs", "autoplay")
-                        Line(null, "Equalizer", "Bass, vocal, treble") { equalizer = true }
-                    }
-                    "Privacy" -> {
-                        Line(null, "Clear search history", "Removes your recent searches") {
-                            onClearSearches(); note = "Search history cleared"
+                    shown.groupBy { it.group }.forEach { (group, rows) ->
+                        // The transitions header is already above the slider
+                        if (!(showSlider && group == "Track transitions")) Heading(group)
+                        Group {
+                            rows.forEachIndexed { i, row ->
+                                if (i > 0) HorizontalDivider(color = Color(0xFF2E2E2E))
+                                SettingRow(row)
+                            }
                         }
-                        Line(null, "Clear recently played", "Also clears Recents and weekly top songs") {
-                            onClearRecent(); LibraryStore(context).clearHistory(); note = "Recently played cleared"
-                        }
                     }
-                    else -> {
-                        val version = context.packageManager.getPackageInfo(context.packageName, 0).versionName
-                        Line(null, "Version", "FreeFy $version") {}
-                        Line(null, "Check for updates", "From GitHub") { onOpen("update") }
-                        Toggle("Check for updates on launch", "autoUpdate")
-                    }
+                    Text(note, Modifier.padding(top = 12.dp), color = green)
                 }
-                Text(note, color = green)
             }
         }
     }

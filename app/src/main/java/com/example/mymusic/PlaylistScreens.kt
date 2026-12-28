@@ -62,7 +62,12 @@ fun TrackRow(song: SongItem, icon: @Composable () -> Unit, onClick: () -> Unit) 
         verticalAlignment = Alignment.CenterVertically) {
         Art(song.thumbnailUrl, Modifier.size(48.dp).clip(RoundedCornerShape(4.dp)))
         Column(Modifier.weight(1f).padding(horizontal = 12.dp)) {
-            Text(song.title, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            val current = song.url == NowPlaying.url
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                if (current) NowBars()
+                Text(song.title, color = if (current) green else Color.White, maxLines = 1,
+                    overflow = TextOverflow.Ellipsis)
+            }
             Text(song.artist, color = Color.Gray, fontSize = 12.sp, maxLines = 1)
         }
         icon()
@@ -124,7 +129,7 @@ fun PlaylistDetail(
 
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 160.dp)) {
         item {
-            Column(Modifier.background(Brush.verticalGradient(listOf(Color(0xFF535353), Color(0xFF121212))))
+            Column(Modifier.background(Brush.verticalGradient(listOf(rememberCoverColor(playlist.cover ?: playlist.songs.firstOrNull()?.thumbnailUrl), Color(0xFF121212))))
                 .padding(16.dp)) {
                 Row(Modifier.fillMaxWidth(), Arrangement.SpaceBetween) {
                     RoundButton(Icons.AutoMirrored.Filled.ArrowBack, "Back", onBack)
@@ -136,10 +141,6 @@ fun PlaylistDetail(
                     Column(Modifier.padding(start = 16.dp)) {
                         Text(playlist.name, color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold, maxLines = 2)
                         Spacer(Modifier.height(8.dp))
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            ProfileAvatar()
-                            Text("  $owner", color = Color.White, fontSize = 13.sp, maxLines = 1)
-                        }
                         TextButton(onClick = { renaming = true }) { Text("Change", color = Color.White) }
                     }
                 }

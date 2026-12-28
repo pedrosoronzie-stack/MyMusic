@@ -59,19 +59,45 @@ fun genreTitle(saved: String): String? {
 
 private val covers = mutableStateMapOf<String, String>()
 
+// Cover art from a song in the genre
+@Composable
+private fun LoadCover(genre: HomeGenre) = LaunchedEffect(genre.query) {
+    if (genre.query.isEmpty() || genre.query in covers) return@LaunchedEffect
+    try {
+        YouTubeMusicClient.search("${genre.query} song").firstOrNull()?.thumbnailUrl
+            ?.let { covers[genre.query] = it }
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: Exception) {
+    }
+}
+
+/** Compact pill for the Home row: small cover and name, a check when picked. */
+@Composable
+private fun GenreChip(genre: HomeGenre, selected: Boolean, onClick: () -> Unit) {
+    LoadCover(genre)
+    Row(
+        Modifier.height(60.dp).clip(RoundedCornerShape(20.dp))
+            .background(Color(0xFF242424))
+            .border(2.dp, if (selected) green else Color.Transparent, RoundedCornerShape(20.dp))
+            .clickable(onClick = onClick).padding(start = 8.dp, end = 18.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Box(Modifier.size(44.dp).clip(RoundedCornerShape(8.dp))
+            .background(Color(genre.color)), Alignment.Center) {
+            // The cover stays visible when picked; only the border changes
+            Text(genre.icon, fontSize = 20.sp)
+            AsyncImage(model = covers[genre.query], contentDescription = null,
+                contentScale = ContentScale.Crop, modifier = Modifier.matchParentSize())
+        }
+        Text(genre.label, Modifier.padding(start = 10.dp), color = Color.White, fontSize = 15.sp,
+            fontWeight = FontWeight.SemiBold)
+    }
+}
+
 @Composable
 private fun GenreCard(genre: HomeGenre, selected: Boolean, modifier: Modifier, onClick: () -> Unit) {
-    // Cover art from a song in the genre; the colored card shows until it loads
-    LaunchedEffect(genre.query) {
-        if (genre.query.isEmpty() || genre.query in covers) return@LaunchedEffect
-        try {
-            YouTubeMusicClient.search("${genre.query} song").firstOrNull()?.thumbnailUrl
-                ?.let { covers[genre.query] = it }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Exception) {
-        }
-    }
+    LoadCover(genre) // the colored card shows until it loads
     val shape = RoundedCornerShape(16.dp)
     val color = Color(genre.color)
     Box(
@@ -103,18 +129,19 @@ fun GenrePicker(selected: String, onSelect: (String) -> Unit) {
     Column {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
-                Text("Pick your vibe 🎧", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.ExtraBold)
+                Text("Pick your vibe", color = Color.White, fontSize = 19.sp, fontWeight = FontWeight.Bold,
+                    letterSpacing = (-0.3).sp)
                 Text("Mix as many as you like", color = Color.Gray, fontSize = 12.sp)
             }
-            TextButton(onClick = { showAll = true }) { Text("See all ›", color = green) }
+            TextButton(onClick = { showAll = true }) { Text("See all", color = green) }
         }
-        LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp), contentPadding = PaddingValues(vertical = 8.dp)) {
+        LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp), contentPadding = PaddingValues(top = 10.dp)) {
             item {
-                GenreCard(forYou, picked.isEmpty(), Modifier.width(100.dp)) { onSelect("") }
+                GenreChip(forYou, picked.isEmpty()) { onSelect("") }
             }
             // Your picks sit at the front
             items(homeGenres.sortedByDescending { it.query in picked }) { g ->
-                GenreCard(g, g.query in picked, Modifier.width(100.dp)) {
+                GenreChip(g, g.query in picked) {
                     onSelect(toggle(picked, g.query).joinToString("|"))
                 }
             }

@@ -1,5 +1,7 @@
 package com.example.mymusic
 
+import android.content.Intent
+import android.content.Context
 import android.net.Uri
 import android.media.audiofx.Equalizer
 import androidx.media3.exoplayer.source.ShuffleOrder
@@ -121,7 +123,8 @@ class PlaybackService : MediaSessionService() {
         var lastTick = SystemClock.elapsedRealtime()
         players = listOf(active, spare)
 
-        val cross = 5000L
+        var cross = 5000L
+        var announced = ""
         var startedAt = -1L
         var length = cross
         var incoming: String? = null
@@ -193,11 +196,27 @@ class PlaybackService : MediaSessionService() {
                     }
                 }
                 val volume = prefs.getFloat("volume", 1f)
-                val enabled = prefs.getBoolean("fade", true)
+                // Slider value in seconds; 0 turns crossfade off
+                cross = prefs.getInt("crossSec", if (prefs.getBoolean("fade", true)) 5 else 0) * 1000L
+                val gapless = prefs.getBoolean("gapless", true)
+                MonoAudioProcessor.enabled = prefs.getBoolean("mono", false)
+
+                // Lets widgets and scrobbler apps know what's playing
+                if (prefs.getBoolean("broadcast", false)) {
+                    val info = "${active.currentMediaItem?.mediaId}${active.isPlaying}"
+                    if (info != announced) {
+                        announced = info
+                        val meta = active.mediaMetadata
+                        sendBroadcast(Intent("com.android.music.metachanged")
+                            .putExtra("track", meta.title?.toString())
+                            .putExtra("artist", meta.artist?.toString())
+                            .putExtra("playing", active.isPlaying))
+                    }
+                }
                 val position = active.currentPosition
                 val duration = active.duration
                 val remaining = duration - position
-                val canCross = enabled && duration > 20_000 && active.hasNextMediaItem() &&
+                val canCross = cross > 0 && duration > 20_000 && active.hasNextMediaItem() &&
                         active.repeatMode != Player.REPEAT_MODE_ONE
                 var fade = 1f
 
@@ -231,10 +250,14 @@ class PlaybackService : MediaSessionService() {
                         length = remaining
                         startedAt = now
                         fade = 0f
-                    } else if (enabled) {
-                        // Short fades for songs you pick yourself and for the last song
-                        fade = (position / 600f).coerceIn(0f, 1f)
-                        if (!canCross && duration > 0) fade = minOf(fade, (remaining / 3000f).coerceIn(0f, 1f))
+                    } else {
+                        // With gapless on and no crossfade, songs run straight into each other
+                        val soften = cross > 0 || !gapless
+                        if (soften) fade = (position / 600f).coerceIn(0f, 1f)
+                        if (soften && !canCross && duration > 0) {
+                            val tail = if (cross > 0) 3000f else 1000f
+                            fade = minOf(fade, (remaining / tail).coerceIn(0f, 1f))
+                        }
                         val since = now - fadeOutAt
                         if (since < 1000) fade = minOf(fade, (1f - since / 150f).coerceAtLeast(0f))
                     }

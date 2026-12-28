@@ -86,17 +86,21 @@ private suspend fun findUpdate(context: Context): Update? = withContext(Dispatch
     }
 }
 
-private suspend fun install(context: Context, update: Update) {
+private suspend fun install(context: Context, update: Update, onProgress: (Long, Long) -> Unit) {
     val manager = context.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
     val id = manager.enqueue(
         DownloadManager.Request(Uri.parse(update.apk)).setTitle("FreeFy ${update.tag}")
             .setDestinationInExternalFilesDir(context, Environment.DIRECTORY_DOWNLOADS, "FreeFy-${update.tag}.apk")
     )
     while (true) {
-        delay(800)
+        delay(400)
         val status = manager.query(DownloadManager.Query().setFilterById(id)).use {
-            if (it.moveToFirst()) it.getInt(it.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS))
-            else DownloadManager.STATUS_FAILED
+            if (!it.moveToFirst()) return@use DownloadManager.STATUS_FAILED
+            onProgress(
+                it.getLong(it.getColumnIndexOrThrow(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR)),
+                it.getLong(it.getColumnIndexOrThrow(DownloadManager.COLUMN_TOTAL_SIZE_BYTES))
+            )
+            it.getInt(it.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS))
         }
         if (status == DownloadManager.STATUS_FAILED) error("Download failed")
         if (status == DownloadManager.STATUS_SUCCESSFUL) break
@@ -116,6 +120,9 @@ fun UpdateDialog(manual: Boolean, onDismiss: () -> Unit) {
     var update by remember { mutableStateOf<Update?>(null) }
     var status by remember { mutableStateOf("Checking for updates...") }
     var busy by remember { mutableStateOf(false) }
+    var done by remember { mutableLongStateOf(0L) }
+    var total by remember { mutableLongStateOf(0L) }
+    var started by remember { mutableLongStateOf(0L) }
     LaunchedEffect(Unit) {
         try {
             update = findUpdate(context)
@@ -127,31 +134,65 @@ fun UpdateDialog(manual: Boolean, onDismiss: () -> Unit) {
         }
     }
     if (!manual && update == null) return
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("App update") },
-        text = { Text(status) },
-        confirmButton = {
-            update?.let { found ->
-                TextButton(enabled = !busy, onClick = {
-                    busy = true
-                    status = "Downloading..."
-                    scope.launch {
-                        try {
-                            install(context, found)
-                            status = "Follow the install prompt."
-                        } catch (e: CancellationException) {
-                            throw e
-                        } catch (e: Exception) {
-                            status = "Update failed: ${e.message}"
-                        }
-                        busy = false
-                    }
-                }) { Text("Update", color = green) }
+    fun download(found: Update) {
+        busy = true
+        done = 0L
+        total = 0L
+        started = System.currentTimeMillis()
+        status = "Downloading..."
+        scope.launch {
+            try {
+                install(context, found) { d, t -> done = d; total = t }
+                status = "Ready! Follow the install prompt."
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                status = "Update failed: ${e.message}"
             }
-        },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("Later") } }
-    )
+            busy = false
+        }
+    }
+    androidx.compose.ui.window.Dialog(onDismissRequest = { if (!busy) onDismiss() }) {
+        Column(
+            Modifier.fillMaxWidth().clip(androidx.compose.foundation.shape.RoundedCornerShape(24.dp))
+                .background(androidx.compose.ui.graphics.Brush.verticalGradient(listOf(Color(0xFF1F4D36), Color(0xFF181818))))
+                .padding(24.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Box(Modifier.size(64.dp).background(green, CircleShape), Alignment.Center) {
+                Text("↓", color = Color.Black, style = MaterialTheme.typography.headlineLarge)
+            }
+            Text(if (update != null) "New update" else "App update", Modifier.padding(top = 16.dp),
+                color = Color.White, style = MaterialTheme.typography.headlineSmall)
+            Text(status, Modifier.padding(top = 8.dp), color = Color.LightGray,
+                textAlign = androidx.compose.ui.text.style.TextAlign.Center)
+            if (busy) {
+                val fraction = if (total > 0) (done.toFloat() / total).coerceIn(0f, 1f) else 0f
+                LinearProgressIndicator(
+                    progress = { fraction },
+                    modifier = Modifier.fillMaxWidth().padding(top = 20.dp).height(8.dp),
+                    color = green, trackColor = Color(0xFF333333)
+                )
+                val elapsed = System.currentTimeMillis() - started
+                val left = if (done > 0 && total > 0) (total - done) * elapsed / done / 1000 else -1L
+                Text("${(fraction * 100).toInt()}%", color = Color.White,
+                    style = MaterialTheme.typography.titleLarge)
+                if (left >= 0) Text(
+                    "%.1f of %.1f MB • about %d s left".format(done / 1e6, total / 1e6, left),
+                    color = Color.Gray, style = MaterialTheme.typography.bodySmall
+                )
+            } else {
+                update?.let { found ->
+                    Button(
+                        onClick = { download(found) },
+                        modifier = Modifier.fillMaxWidth().padding(top = 20.dp).height(50.dp),
+                        colors = ButtonDefaults.buttonColors(green, Color.Black)
+                    ) { Text("Update now") }
+                }
+                TextButton(onClick = onDismiss) { Text(if (update != null) "Later" else "Close", color = Color.LightGray) }
+            }
+        }
+    }
 }
 
 @Composable

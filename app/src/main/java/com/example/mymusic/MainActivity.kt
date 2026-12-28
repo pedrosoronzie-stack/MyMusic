@@ -298,6 +298,10 @@ fun MusicPlayerApp() {
     var currentSong by remember { mutableStateOf<SongItem?>(null) }
     var isLoadingStream by remember { mutableStateOf(false) }
     var isPlaying by remember { mutableStateOf(false) }
+    SideEffect {
+        NowPlaying.url = currentSong?.url
+        NowPlaying.playing = isPlaying
+    }
     var showFullPlayer by remember { mutableStateOf(false) }
     var currentPositionMs by remember { mutableLongStateOf(0L) }
     var durationMs by remember { mutableLongStateOf(0L) }
@@ -721,16 +725,30 @@ fun MusicPlayerApp() {
                             currentUrl = currentSong?.url,
                             leftInSongMs = (durationMs - currentPositionMs).coerceAtLeast(0L),
                             onBack = { openPlaylistId = null },
-                            onPlay = {
+                            onPlay = { song, queue ->
                                 isShuffle = false
-                                playSong(it, list)
+                                playSong(song, queue)
                             },
                             onShuffle = {
                                 isShuffle = true
                                 playSong(list.random(), list)
                             },
                             onOptions = { optionsSheetSong = it },
-                            onDelete = { song -> downloadedSongs = downloadedSongs.filterNot { it.url == song.url } }
+                            onDelete = { song -> downloadedSongs = downloadedSongs.filterNot { it.url == song.url } },
+                            onAdd = if (special == "_top") null else ({ currentTab = AppTab.SEARCH }),
+                            onReorder = when (special) {
+                                "_liked" -> ({ new: List<SongItem> -> likedSongs = new })
+                                "_downloads" -> ({ new: List<SongItem> -> downloadedSongs = new })
+                                else -> null
+                            },
+                            onTogglePlay = {
+                                mediaController?.let { if (it.isPlaying) it.pause() else { it.prepare(); it.play() } }
+                            },
+                            onDownloadAll = {
+                                downloadedSongs = (downloadedSongs + list).distinctBy { it.url }
+                                list.forEach { Downloads.start(context, it) }
+                            },
+                            onQueue = { addToQueue(it) }
                         )
                     } else if (openPlaylist != null && shownTab == AppTab.LIBRARY) PlaylistDetail(
                         playlist = openPlaylist,
@@ -1459,9 +1477,9 @@ fun MusicPlayerApp() {
                     Brush.verticalGradient(
                         colors = listOf(
                             Color(0x00121212),
-                            Color(0xB8121212),
-                            Color(0xE0121212),
-                            Color(0xF2121212)
+                            Color.Transparent,
+                            Color(0x99121212),
+                            Color(0xE6121212)
                         )
                     )
                 )
@@ -1481,7 +1499,7 @@ fun MusicPlayerApp() {
                         .fillMaxWidth()
                         .padding(horizontal = 8.dp, vertical = 4.dp)
                         .clip(RoundedCornerShape(8.dp))
-                        .background(Color(0xFF3E2C1E))
+                        .background(rememberCoverColor(song.thumbnailUrl))
                         .clickable { showFullPlayer = true }
                 ) {
                     Row(
@@ -1614,7 +1632,6 @@ fun MusicPlayerApp() {
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(54.dp)
-                    .background(Color(0xCC121212))
                     .navigationBarsPadding(),
                 horizontalArrangement = Arrangement.SpaceAround,
                 verticalAlignment = Alignment.CenterVertically
@@ -1650,12 +1667,12 @@ fun MusicPlayerApp() {
                                 AppTab.LIBRARY -> Icons.Filled.LibraryMusic
                             },
                             contentDescription = tab.label,
-                            tint = if (selected) Color.White else Color(0xFF9E9E9E),
+                            tint = if (selected) SpotifyGreen else Color(0xFF9E9E9E),
                             modifier = Modifier.size(22.dp)
                         )
                         Text(
                             text = tab.label,
-                            color = if (selected) Color.White else Color(0xFF9E9E9E),
+                            color = if (selected) SpotifyGreen else Color(0xFF9E9E9E),
                             fontSize = 10.sp,
                             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal
                         )
@@ -2317,7 +2334,7 @@ private fun SquareSongCard(
 ) {
     Column(
         modifier = Modifier
-            .width(136.dp)
+            .width(180.dp)
             .clickable { onClick() }
     ) {
         AsyncImage(
@@ -2325,7 +2342,7 @@ private fun SquareSongCard(
             contentDescription = song.title,
             contentScale = ContentScale.Crop,
             modifier = Modifier
-                .size(136.dp)
+                .size(180.dp)
                 .clip(RoundedCornerShape(8.dp))
                 .background(CardDark)
         )
@@ -2333,7 +2350,7 @@ private fun SquareSongCard(
         Text(
             text = song.title,
             color = Color.White,
-            fontSize = 13.sp,
+            fontSize = 15.sp,
             fontWeight = FontWeight.SemiBold,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis
@@ -2377,14 +2394,17 @@ private fun SpotifySongRow(
         )
         Spacer(modifier = Modifier.width(12.dp))
         Column(modifier = Modifier.weight(1f)) {
-            Text(
-                text = song.title,
-                color = if (isCurrent) SpotifyGreen else Color.White,
-                fontSize = 15.sp,
-                fontWeight = FontWeight.Medium,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                if (song.url == NowPlaying.url) NowBars()
+                Text(
+                    text = song.title,
+                    color = if (isCurrent) SpotifyGreen else Color.White,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
             Spacer(modifier = Modifier.height(2.dp))
             Text(
                 text = "Song • ${song.artist}",
@@ -2395,21 +2415,21 @@ private fun SpotifySongRow(
             )
         }
 
-        IconButton(onClick = onOpenOptions) {
-            Icon(
-                imageVector = Icons.Filled.MoreVert,
-                contentDescription = "More options",
-                tint = MutedText,
-                modifier = Modifier.size(20.dp)
-            )
-        }
-
         IconButton(onClick = onToggleLike) {
             Icon(
                 imageVector = if (isLiked) Icons.Filled.CheckCircle else Icons.Outlined.AddCircleOutline,
                 contentDescription = if (isLiked) "Saved to Liked" else "Add to Liked",
                 tint = if (isLiked) SpotifyGreen else MutedText,
                 modifier = Modifier.size(22.dp)
+            )
+        }
+
+        IconButton(onClick = onOpenOptions) {
+            Icon(
+                imageVector = Icons.Filled.MoreVert,
+                contentDescription = "More options",
+                tint = MutedText,
+                modifier = Modifier.size(20.dp)
             )
         }
     }

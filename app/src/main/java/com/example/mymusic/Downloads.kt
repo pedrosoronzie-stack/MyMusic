@@ -1,5 +1,15 @@
 package com.example.mymusic
 
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import androidx.compose.ui.zIndex
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.material.icons.filled.*
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.gestures.scrollBy
+import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.background
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.MoreVert
@@ -36,6 +46,7 @@ import org.schabi.newpipe.extractor.services.youtube.YoutubeParsingHelper
 object Downloads {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val http = OkHttpClient()
+    private val slots = Semaphore(2)
     private const val CHUNK = 1_000_000L
 
     // url -> percent, or -1 if it failed
@@ -52,7 +63,7 @@ object Downloads {
         val target = file(app, song.url)
         if (target.exists() || (progress[song.url] ?: -1) >= 0) return
         progress[song.url] = 0
-        scope.launch {
+        scope.launch { slots.withPermit {
             val part = File(target.path + ".part")
             try {
                 val stream = YouTubeMusicClient.getAudioStreamUrl(song.url) ?: error("No audio")
@@ -82,7 +93,7 @@ object Downloads {
                 part.delete()
                 progress[song.url] = -1
             }
-        }
+        } }
     }
 }
 
@@ -107,7 +118,7 @@ private fun seconds(context: Context, song: SongItem): Long {
     }
 }
 
-/** Playlist-style page for Liked Songs, My Top 100 and Downloads. */
+/** Spotify-style page for Liked Songs, My Top 100 and Downloads. */
 @Composable
 fun CollectionScreen(
     title: String,
@@ -116,78 +127,154 @@ fun CollectionScreen(
     currentUrl: String?,
     leftInSongMs: Long,
     onBack: () -> Unit,
-    onPlay: (SongItem) -> Unit,
+    onPlay: (SongItem, List<SongItem>) -> Unit,
     onShuffle: () -> Unit,
     onOptions: (SongItem) -> Unit,
-    onDelete: (SongItem) -> Unit
+    onDelete: (SongItem) -> Unit,
+    onAdd: (() -> Unit)?,
+    onReorder: ((List<SongItem>) -> Unit)?,
+    onTogglePlay: () -> Unit,
+    onDownloadAll: () -> Unit,
+    onQueue: (SongItem) -> Unit
 ) {
     val context = LocalContext.current
-    val owner = remember {
-        context.getSharedPreferences("account", 0)
-            .let { it.getString("customName", null) ?: it.getString("name", null) } ?: "You"
-    }
     fun saved(song: SongItem) = Downloads.progress[song.url] == null && Downloads.file(context, song.url).exists()
-    val ready = if (downloads) songs.filter { saved(it) } else songs
-    val lengths = remember(ready) {
-        ready.map { if (Downloads.file(context, it.url).exists()) seconds(context, it) else it.durationSeconds }
+    var sort by remember { mutableStateOf("Custom order") }
+    var sortMenu by remember { mutableStateOf(false) }
+    var selecting by remember { mutableStateOf(false) }
+    var selected by remember { mutableStateOf(emptySet<String>()) }
+    val shown = when (sort) {
+        "Title" -> songs.sortedBy { it.title.lowercase() }
+        "Artist" -> songs.sortedBy { it.artist.lowercase() }
+        else -> songs
     }
-    val index = ready.indexOfFirst { it.url == currentUrl }
+    val lengths = remember(shown) {
+        shown.map { if (Downloads.file(context, it.url).exists()) seconds(context, it) else it.durationSeconds }
+    }
+    val index = shown.indexOfFirst { it.url == currentUrl }
+    val playingHere = index >= 0 && NowPlaying.playing
+    val canDrag = onReorder != null && sort == "Custom order" && !selecting
 
-    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 160.dp)) {
+    // Long-press drag to reorder
+    val latest by rememberUpdatedState(songs)
+    var dragged by remember { mutableStateOf<String?>(null) }
+    var offset by remember { mutableFloatStateOf(0f) }
+    var rowHeight by remember { mutableIntStateOf(1) }
+    val list = rememberLazyListState()
+    val scope = rememberCoroutineScope()
+    val top = rememberCoverColor(songs.firstOrNull()?.thumbnailUrl)
+
+    LazyColumn(Modifier.fillMaxSize(), list, contentPadding = PaddingValues(bottom = 160.dp)) {
         item {
-            Column(Modifier.background(Brush.verticalGradient(listOf(Color(0xFF535353), Color(0xFF121212))))
+            Column(Modifier.background(Brush.verticalGradient(listOf(top, Color(0xFF121212))))
                 .fillMaxWidth().padding(16.dp)) {
-                RoundButton(Icons.AutoMirrored.Filled.ArrowBack, "Back", onBack)
-                Row(Modifier.padding(top = 16.dp), verticalAlignment = Alignment.CenterVertically) {
-                    PlaylistCover(songs, 128.dp)
-                    Column(Modifier.padding(start = 16.dp)) {
-                        Text(title, color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold)
-                        Row(Modifier.padding(top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                            ProfileAvatar()
-                            Text("  $owner", color = Color.White, fontSize = 13.sp, maxLines = 1)
-                        }
+                IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back", tint = Color.White) }
+                Text(title, Modifier.padding(top = 20.dp), color = Color.White, fontSize = 26.sp,
+                    fontWeight = FontWeight.ExtraBold)
+                val time = if (index >= 0) "${clock(leftInSongMs / 1000 + lengths.drop(index + 1).sum())} left"
+                else clock(lengths.sum())
+                Text("${songs.size} songs • $time", color = Color.LightGray, fontSize = 13.sp)
+                Row(Modifier.fillMaxWidth().padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(onClick = onDownloadAll) {
+                        Icon(Icons.Filled.ArrowCircleDown, "Download all",
+                            tint = if (songs.isNotEmpty() && songs.all { saved(it) }) Color(0xFF1ED760) else Color.LightGray)
+                    }
+                    Spacer(Modifier.weight(1f))
+                    IconButton(onClick = onShuffle, enabled = songs.isNotEmpty()) {
+                        Icon(Icons.Filled.Shuffle, "Shuffle play", tint = Color(0xFF1ED760))
+                    }
+                    IconButton(
+                        onClick = { if (index >= 0) onTogglePlay() else shown.firstOrNull()?.let { onPlay(it, shown) } },
+                        modifier = Modifier.size(56.dp)
+                    ) {
+                        Icon(if (playingHere) Icons.Filled.PauseCircle else Icons.Filled.PlayCircle, "Play",
+                            Modifier.size(56.dp), tint = Color(0xFF1ED760))
                     }
                 }
-                Row(Modifier.fillMaxWidth().padding(top = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Text("${songs.size} songs", color = Color.LightGray, fontSize = 13.sp, modifier = Modifier.weight(1f))
-                    if (songs.isNotEmpty()) {
-                        IconButton(onClick = onShuffle) {
-                            Icon(Icons.Filled.Shuffle, "Shuffle play", tint = Color(0xFF1ED760))
+                if (selecting) Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    ActionChip(Icons.Filled.Close, "Done") { selecting = false; selected = emptySet() }
+                    ActionChip(Icons.Filled.QueueMusic, "Queue") {
+                        shown.filter { it.url in selected }.asReversed().forEach(onQueue)
+                        selecting = false; selected = emptySet()
+                    }
+                    if (title != "My Top 100") ActionChip(Icons.Filled.Delete, "Remove") {
+                        shown.filter { it.url in selected }.forEach {
+                            if (downloads) Downloads.file(context, it.url).delete()
                         }
-                        IconButton(onClick = { onPlay(songs.first()) }) {
-                            Icon(Icons.Filled.PlayCircle, "Play", Modifier.size(48.dp), tint = Color(0xFF1ED760))
+                        if (downloads) shown.filter { it.url in selected }.forEach(onDelete)
+                        else onReorder?.invoke(songs.filterNot { it.url in selected })
+                        selecting = false; selected = emptySet()
+                    }
+                } else Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (onAdd != null) ActionChip(Icons.Filled.Add, "Add", onAdd)
+                    Box {
+                        ActionChip(Icons.Filled.SwapVert, "Sort") { sortMenu = true }
+                        DropdownMenu(sortMenu, { sortMenu = false }) {
+                            listOf("Custom order", "Title", "Artist").forEach { option ->
+                                DropdownMenuItem({ Text(if (option == sort) "✓ $option" else option) },
+                                    { sort = option; sortMenu = false })
+                            }
                         }
                     }
-                }
-                Box(Modifier.fillMaxWidth().padding(top = 16.dp), Alignment.Center) {
-                    // Total length, or time left while you play through this list
-                    WhitePill(
-                        if (index >= 0) "${clock(leftInSongMs / 1000 + lengths.drop(index + 1).sum())} left"
-                        else "Total time  ${clock(lengths.sum())}"
-                    ) {}
+                    ActionChip(Icons.Filled.Checklist, "Select") { selecting = true }
                 }
             }
         }
         if (songs.isEmpty()) item { Text("Nothing here yet", Modifier.padding(16.dp), color = Color.Gray) }
-        items(songs) { song ->
+        items(shown, key = { it.url }) { song ->
             val percent = Downloads.progress[song.url]
-            TrackRow(song, {
-                if (downloads) {
-                    if (percent != null && percent >= 0) Text("$percent%", color = Color.Gray)
-                    else {
-                        if (!saved(song)) IconButton(onClick = { Downloads.start(context, song) }) {
-                            Icon(Icons.Filled.Download, "Retry download", tint = Color.White)
-                        }
-                        IconButton(onClick = {
-                            Downloads.file(context, song.url).delete()
-                            Downloads.progress.remove(song.url)
-                            onDelete(song)
-                        }) { Icon(Icons.Filled.Delete, "Delete", tint = Color.Gray) }
+            val drag = if (!canDrag) Modifier else Modifier.pointerInput(song.url) {
+                detectDragGesturesAfterLongPress(
+                    onDragStart = { dragged = song.url; offset = 0f },
+                    onDragEnd = { dragged = null },
+                    onDragCancel = { dragged = null }
+                ) { change, amount ->
+                    change.consume()
+                    offset += amount.y
+                    val from = latest.indexOfFirst { it.url == song.url }
+                    val to = if (offset > rowHeight / 2) from + 1 else if (offset < -rowHeight / 2) from - 1 else from
+                    if (from >= 0 && to != from && to in latest.indices) {
+                        onReorder?.invoke(latest.toMutableList().apply { add(to, removeAt(from)) })
+                        offset += if (to > from) -rowHeight.toFloat() else rowHeight.toFloat()
                     }
-                } else IconButton(onClick = { onOptions(song) }) {
-                    Icon(Icons.Filled.MoreVert, "Options", tint = Color.Gray)
+                    // Scroll when dragged near the top or bottom edge
+                    val info = list.layoutInfo
+                    info.visibleItemsInfo.firstOrNull { it.key == song.url }?.let {
+                        val y = it.offset + offset
+                        val step = if (y < rowHeight) -18f else if (y > info.viewportEndOffset - rowHeight * 3) 18f else 0f
+                        if (step != 0f) scope.launch { offset += list.scrollBy(step) }
+                    }
                 }
-            }) { onPlay(song) }
+            }
+            Box(Modifier.onSizeChanged { rowHeight = it.height }
+                .zIndex(if (dragged == song.url) 1f else 0f)
+                .graphicsLayer { translationY = if (dragged == song.url) offset else 0f }
+                .background(if (dragged == song.url) Color(0xFF2A2A2A) else Color.Transparent)
+                .then(drag)) {
+                TrackRow(song, {
+                    if (selecting) Checkbox(song.url in selected, { on ->
+                        selected = if (on) selected + song.url else selected - song.url
+                    })
+                    else if (downloads) {
+                        if (percent != null && percent >= 0) Text("$percent%", color = Color.Gray)
+                        else {
+                            if (!saved(song)) IconButton(onClick = { Downloads.start(context, song) }) {
+                                Icon(Icons.Filled.Download, "Retry download", tint = Color.White)
+                            }
+                            IconButton(onClick = {
+                                Downloads.file(context, song.url).delete()
+                                Downloads.progress.remove(song.url)
+                                onDelete(song)
+                            }) { Icon(Icons.Filled.Delete, "Delete", tint = Color.Gray) }
+                        }
+                    } else IconButton(onClick = { onOptions(song) }) {
+                        Icon(Icons.Filled.MoreVert, "Options", tint = Color.Gray)
+                    }
+                }) {
+                    if (selecting) selected = if (song.url in selected) selected - song.url else selected + song.url
+                    else onPlay(song, shown)
+                }
+            }
         }
     }
 }

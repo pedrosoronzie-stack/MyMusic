@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "458795484798",
+    "project_id": "freefy-c39d2",
+    "storage_bucket": "freefy-c39d2.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:458795484798:android:5bd505d0ed1ec052e2ba2f",
+        "android_client_info": {
+          "package_name": "com.example.mymusic"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyA-8hFVbicP7xcXKjfdnUCdm89oU-v7Frw"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

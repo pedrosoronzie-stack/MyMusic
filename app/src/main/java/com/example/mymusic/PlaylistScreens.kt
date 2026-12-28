@@ -127,7 +127,7 @@ fun PlaylistDetail(
         }
     }
 
-    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 16.dp)) {
+    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 16.dp + LocalBarHeight.current)) {
         item {
             Column(Modifier.background(Brush.verticalGradient(listOf(rememberCoverColor(playlist.cover ?: playlist.songs.firstOrNull()?.thumbnailUrl), Color(0xFF121212))))
                 .padding(16.dp)) {

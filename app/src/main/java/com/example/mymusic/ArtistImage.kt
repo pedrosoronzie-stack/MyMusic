@@ -16,6 +16,7 @@ import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
@@ -126,9 +127,9 @@ fun ArtistScreen(
     fun playAll() { songs.firstOrNull()?.let { onPlay(it, songs) } }
 
     Box(Modifier.fillMaxSize().background(pageColor)) {
-        LazyColumn(Modifier.fillMaxSize(), state = scroll, contentPadding = PaddingValues(bottom = 24.dp)) {
+        LazyColumn(Modifier.fillMaxSize(), state = scroll, contentPadding = PaddingValues(bottom = 24.dp + LocalBarHeight.current)) {
             item {
-                Box(Modifier.fillMaxWidth().height(320.dp)) {
+                Box(Modifier.fillMaxWidth().height(320.dp).clipToBounds()) {
                     // The photo drifts at half speed and fades while you scroll
                     AsyncImage(
                         model = profile?.thumbnailUrl ?: songs.firstOrNull()?.thumbnailUrl,

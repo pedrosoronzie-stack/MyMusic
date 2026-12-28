@@ -78,7 +78,7 @@ fun BrowseScreen(
         }
     }
 
-    LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp), contentPadding = PaddingValues(bottom = 16.dp)) {
+    LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp), contentPadding = PaddingValues(bottom = 16.dp + LocalBarHeight.current)) {
         item { Heading("Browse all") }
         items(cards.chunked(2)) { row ->
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {

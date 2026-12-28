@@ -132,7 +132,121 @@ private val trendingSearches = listOf<(String) -> String>(
     { "classic $it" }, { "underrated $it" }
 )
 
-/** A growing list of songs for some genres. Each [loadMore] reads a few more result pages. */
+// Apple's genre numbers, with the country whose chart is used for each
+private val genreCharts = mapOf(
+    "anime songs" to ("jp" to 29), "jpop" to ("jp" to 27), "kpop" to ("kr" to 51),
+    "pop" to ("us" to 14), "hip hop" to ("us" to 18), "r&b" to ("us" to 15), "rock" to ("us" to 21),
+    "country music" to ("us" to 6), "jazz" to ("us" to 11), "classical music" to ("us" to 5),
+    "edm" to ("us" to 17), "metal" to ("us" to 1153), "reggae" to ("us" to 24),
+    "latin music" to ("us" to 12), "indie" to ("us" to 20)
+)
+
+// iTunes top songs for one genre as (title, artist), best seller first
+private suspend fun genreChart(country: String, genre: Int): List<Pair<String, String>> = withContext(Dispatchers.IO) {
+    try {
+        val url = "https://itunes.apple.com/$country/rss/topsongs/limit=100/genre=$genre/json"
+        http.newCall(Request.Builder().url(url).build()).execute().use { r ->
+            val songs = JSONObject(r.body!!.string()).getJSONObject("feed").getJSONArray("entry")
+            (0 until songs.length()).map {
+                val song = songs.getJSONObject(it)
+                song.getJSONObject("im:name").getString("label") to
+                        song.getJSONObject("im:artist").getString("label")
+            }
+        }
+    } catch (_: Exception) {
+        emptyList()
+    }
+}
+
+/** Which chart orders the genre lists. Chosen in Settings. */
+object ChartSettings {
+    var source = "itunes" // "itunes", "lastfm" or "views"
+        private set
+    var lastFmKey = ""
+        private set
+
+    fun restore(context: android.content.Context) {
+        val prefs = settingsPrefs(context)
+        source = prefs.getString("chartSource", "itunes") ?: "itunes"
+        lastFmKey = prefs.getString("lastFmKey", "").orEmpty()
+    }
+
+    fun save(context: android.content.Context, newSource: String, newKey: String) {
+        settingsPrefs(context).edit().putString("chartSource", newSource).putString("lastFmKey", newKey.trim()).apply()
+        restore(context)
+        trendingCache.clear()
+    }
+
+    val label get() = when (source) {
+        "lastfm" -> "Last.fm"
+        "views" -> "YouTube views"
+        else -> "iTunes sales"
+    }
+}
+
+private suspend fun lastFmChart(genre: String): List<Pair<String, String>> = withContext(Dispatchers.IO) {
+    try {
+        val tag = if (genre == "lagu indonesia") "indonesian" else genre.removeSuffix(" songs").removeSuffix(" music")
+        val url = "https://ws.audioscrobbler.com/2.0/?method=tag.gettoptracks&format=json&limit=100" +
+                "&tag=" + android.net.Uri.encode(tag) + "&api_key=" + android.net.Uri.encode(ChartSettings.lastFmKey)
+        http.newCall(Request.Builder().url(url).build()).execute().use { r ->
+            val songs = JSONObject(r.body!!.string()).getJSONObject("tracks").getJSONArray("track")
+            (0 until songs.length()).map {
+                val song = songs.getJSONObject(it)
+                song.getString("name") to song.getJSONObject("artist").getString("name")
+            }
+        }
+    } catch (_: Exception) {
+        emptyList()
+    }
+}
+
+// The chosen chart for one genre, or nothing to sort by views
+private suspend fun chartFor(genre: String): List<Pair<String, String>> {
+    val apple = genreCharts[genre]
+    val hasKey = ChartSettings.lastFmKey.isNotEmpty()
+    return when {
+        ChartSettings.source == "views" || genre == "songs" -> emptyList()
+        ChartSettings.source == "itunes" && apple != null -> genreChart(apple.first, apple.second)
+        hasKey -> lastFmChart(genre)
+        else -> emptyList()
+    }
+}
+
+@Composable
+fun ChartDialog(onDismiss: () -> Unit) {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    var source by remember { mutableStateOf(ChartSettings.source) }
+    var key by remember { mutableStateOf(ChartSettings.lastFmKey) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Top chart source") },
+        text = {
+            Column {
+                listOf(
+                    "itunes" to "iTunes sales (Last.fm for other genres, if a key is added)",
+                    "lastfm" to "Last.fm tags (needs a key)",
+                    "views" to "YouTube views"
+                ).forEach { (value, name) ->
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        RadioButton(source == value, { source = value })
+                        TextButton(onClick = { source = value }) { Text(name) }
+                    }
+                }
+                OutlinedTextField(key, { key = it }, label = { Text("Last.fm API key") }, singleLine = true)
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = { ChartSettings.save(context, source, key); onDismiss() },
+                enabled = source != "lastfm" || key.isNotBlank()
+            ) { Text("Save") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } }
+    )
+}
+
+/** A list of songs for some genres: chart songs in rank order first, then more from search. */
 class TrendingSongs(genres: List<String>) {
     var songs by mutableStateOf(emptyList<SongItem>())
         private set
@@ -143,8 +257,37 @@ class TrendingSongs(genres: List<String>) {
         genres.map { YouTubeMusicClient.SongPages(search(it)) }
     })
     private val seen = mutableSetOf<String>()
+    private val genreList = genres
+    private var chart: ArrayDeque<Pair<String, String>>? = null
+
+    // With several genres, all the number ones come first, then all the number twos
+    private suspend fun loadChart(): ArrayDeque<Pair<String, String>> = coroutineScope {
+        val lists = genreList.map { async { chartFor(it) } }.awaitAll()
+        val longest = lists.maxOfOrNull { it.size } ?: 0
+        ArrayDeque((0 until longest).flatMap { i -> lists.mapNotNull { it.getOrNull(i) } }.distinct())
+    }
+
+    // Finds the next ten chart songs on YouTube, keeping their order
+    private suspend fun loadRanked(ranked: ArrayDeque<Pair<String, String>>) {
+        val batch = ranked.take(10)
+        val found = coroutineScope {
+            batch.map { (title, artist) ->
+                async {
+                    safeSearch("$artist $title").firstOrNull { it.isSingle() }?.let {
+                        // Use the chart's clean names only when the result is clearly that song
+                        if (it.title.contains(title, ignoreCase = true)) it.copy(title = title, artist = artist) else it
+                    }
+                }
+            }.awaitAll()
+        }
+        repeat(batch.size) { ranked.removeFirst() }
+        songs = songs + found.filterNotNull().filter { seen.add(it.url) }
+        finished = ranked.isEmpty() && pages.isEmpty()
+    }
 
     suspend fun loadMore() {
+        val ranked = chart ?: loadChart().also { chart = it }
+        if (ranked.isNotEmpty()) return loadRanked(ranked)
         val batch = pages.take(4)
         val found = coroutineScope {
             batch.map { page ->
@@ -167,6 +310,8 @@ class TrendingSongs(genres: List<String>) {
         val longest = lists.maxOfOrNull { it.size } ?: 0
         songs = songs + (0 until longest).flatMap { i -> lists.mapNotNull { it.getOrNull(i) } }
             .filter { seen.add(it.url) }
+            // No chart position for these, so the most viewed go first
+            .sortedByDescending { it.views }
         finished = pages.isEmpty()
     }
 }
@@ -215,7 +360,7 @@ fun TopSongsScreen(
             }
         }
         if (list.finished && list.songs.isEmpty()) Text("No results", Modifier.padding(16.dp), color = Color.Gray)
-        LazyColumn(Modifier.weight(1f), state = scroll, contentPadding = PaddingValues(vertical = 8.dp)) {
+        LazyColumn(Modifier.weight(1f), state = scroll, contentPadding = PaddingValues(top = 8.dp, bottom = 8.dp + LocalBarHeight.current)) {
             items(list.songs, key = { it.url }) { row(it, list.songs) }
             if (!list.finished) item { LinearProgressIndicator(Modifier.fillMaxWidth().padding(16.dp)) }
         }

@@ -3,6 +3,8 @@ package com.example.mymusic
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import androidx.compose.ui.zIndex
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.Dispatchers
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.graphics.graphicsLayer
@@ -118,6 +120,11 @@ private fun seconds(context: Context, song: SongItem): Long {
     }
 }
 
+// Separate so the ticking time redraws only this line
+@Composable
+private fun SongSummary(count: Int, time: () -> String) =
+    Text("$count songs • ${time()}", color = Color.LightGray, fontSize = 13.sp)
+
 /** Spotify-style page for Liked Songs, My Top 100 and Downloads. */
 @Composable
 fun CollectionScreen(
@@ -125,7 +132,7 @@ fun CollectionScreen(
     songs: List<SongItem>,
     downloads: Boolean,
     currentUrl: String?,
-    leftInSongMs: Long,
+    leftInSongMs: () -> Long,
     onBack: () -> Unit,
     onPlay: (SongItem, List<SongItem>) -> Unit,
     onShuffle: () -> Unit,
@@ -143,13 +150,25 @@ fun CollectionScreen(
     var sortMenu by remember { mutableStateOf(false) }
     var selecting by remember { mutableStateOf(false) }
     var selected by remember { mutableStateOf(emptySet<String>()) }
-    val shown = when (sort) {
-        "Title" -> songs.sortedBy { it.title.lowercase() }
-        "Artist" -> songs.sortedBy { it.artist.lowercase() }
-        else -> songs
+    val shown = remember(songs, sort) {
+        when (sort) {
+            "Title" -> songs.sortedBy { it.title.lowercase() }
+            "Artist" -> songs.sortedBy { it.artist.lowercase() }
+            else -> songs
+        }
     }
-    val lengths = remember(shown) {
-        shown.map { if (Downloads.file(context, it.url).exists()) seconds(context, it) else it.durationSeconds }
+    // Reading files is slow, so it happens in the background
+    val lengths by produceState(shown.map { it.durationSeconds }, shown) {
+        value = withContext(Dispatchers.IO) {
+            shown.map { if (Downloads.file(context, it.url).exists()) seconds(context, it) else it.durationSeconds }
+        }
+    }
+    val downloading = Downloads.progress.size
+    val allSaved by produceState(false, songs, downloading) {
+        val active = Downloads.progress.keys.toSet()
+        value = withContext(Dispatchers.IO) {
+            songs.isNotEmpty() && songs.all { it.url !in active && Downloads.file(context, it.url).exists() }
+        }
     }
     val index = shown.indexOfFirst { it.url == currentUrl }
     val playingHere = index >= 0 && NowPlaying.playing
@@ -164,20 +183,21 @@ fun CollectionScreen(
     val scope = rememberCoroutineScope()
     val top = rememberCoverColor(songs.firstOrNull()?.thumbnailUrl)
 
-    LazyColumn(Modifier.fillMaxSize(), list, contentPadding = PaddingValues(bottom = 16.dp)) {
+    LazyColumn(Modifier.fillMaxSize(), list, contentPadding = PaddingValues(bottom = 16.dp + LocalBarHeight.current)) {
         item {
             Column(Modifier.background(Brush.verticalGradient(listOf(top, Color(0xFF121212))))
                 .fillMaxWidth().padding(16.dp)) {
                 IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back", tint = Color.White) }
                 Text(title, Modifier.padding(top = 20.dp), color = Color.White, fontSize = 26.sp,
                     fontWeight = FontWeight.ExtraBold)
-                val time = if (index >= 0) "${clock(leftInSongMs / 1000 + lengths.drop(index + 1).sum())} left"
-                else clock(lengths.sum())
-                Text("${songs.size} songs • $time", color = Color.LightGray, fontSize = 13.sp)
+                SongSummary(songs.size) {
+                    if (index >= 0) "${clock(leftInSongMs() / 1000 + lengths.drop(index + 1).sum())} left"
+                    else clock(lengths.sum())
+                }
                 Row(Modifier.fillMaxWidth().padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                     IconButton(onClick = onDownloadAll) {
                         Icon(Icons.Filled.ArrowCircleDown, "Download all",
-                            tint = if (songs.isNotEmpty() && songs.all { saved(it) }) Color(0xFF1DB954) else Color.LightGray)
+                            tint = if (allSaved) Color(0xFF1DB954) else Color.LightGray)
                     }
                     Spacer(Modifier.weight(1f))
                     IconButton(onClick = onShuffle, enabled = songs.isNotEmpty()) {

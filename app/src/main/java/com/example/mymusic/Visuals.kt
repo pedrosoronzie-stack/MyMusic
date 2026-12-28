@@ -20,6 +20,9 @@ import coil3.toBitmap
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
+/** Height of the floating player and nav bar, so lists can scroll clear of them. */
+val LocalBarHeight = compositionLocalOf { 0.dp }
+
 /** What is playing now, so any song list can mark it. */
 object NowPlaying {
     var url by mutableStateOf<String?>(null)

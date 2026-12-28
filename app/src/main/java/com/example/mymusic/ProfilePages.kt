@@ -260,6 +260,7 @@ fun SettingsPage(
     var section by remember { mutableStateOf("") }
     var query by remember { mutableStateOf<String?>(null) } // null = search closed
     var equalizer by remember { mutableStateOf(false) }
+    var charts by remember { mutableStateOf(false) }
     var note by remember { mutableStateOf("") }
 
     val account = context.getSharedPreferences("account", 0)
@@ -290,6 +291,7 @@ fun SettingsPage(
         row("Playback", "Listening controls", "Device broadcast status",
             "Let other apps see what you're playing", "broadcast", false)
         row("Playback", "Listening controls", "Equalizer", "Bass, vocal, treble", onClick = { equalizer = true })
+        row("Playback", "Charts", "Top chart source", ChartSettings.label, onClick = { charts = true })
         row("Playback", "Video controls", "Larger video in Now Playing Bar", "Coming with music videos",
             "bigVideo", false, false)
         row("Playback", "Video controls", "Picture in picture", "Coming with music videos", "pip", false, false)
@@ -368,6 +370,7 @@ fun SettingsPage(
         }
     }
     if (equalizer) EqualizerDialog { equalizer = false }
+    if (charts) ChartDialog { charts = false }
 }
 
 /** First-launch sign-in screen. */

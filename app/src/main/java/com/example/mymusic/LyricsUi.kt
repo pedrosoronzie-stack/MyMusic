@@ -53,7 +53,8 @@ fun LyricsCard(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val seconds = if (song.durationSeconds > 0) song.durationSeconds else durationMs / 1000
-    var lyrics by remember(song.url) { mutableStateOf<Lyrics?>(null) }
+    var tracks by remember(song.url) { mutableStateOf<List<Lyrics>?>(null) }
+    var tab by remember(song.url) { mutableIntStateOf(0) }
     var menu by remember { mutableStateOf(false) }
     // Stays true until the closing animation has finished
     val shown = remember { MutableTransitionState(false) }
@@ -61,7 +62,7 @@ fun LyricsCard(
     var searching by remember { mutableStateOf(false) }
     var now by remember { mutableLongStateOf(0L) }
     LaunchedEffect(song.url, seconds > 0) {
-        if (seconds > 0) lyrics = LyricsRepo.load(context, song, seconds)
+        if (seconds > 0) tracks = LyricsRepo.load(context, song, seconds)
     }
     LaunchedEffect(song.url) {
         while (true) {
@@ -69,9 +70,12 @@ fun LyricsCard(
             delay(250)
         }
     }
+    // Replaces the lyrics on the open tab
     fun use(new: Lyrics) {
-        lyrics = new
-        LyricsRepo.save(context, song.url, new)
+        val all = tracks.orEmpty().toMutableList()
+        if (tab in all.indices) all[tab] = new.copy(label = all[tab].label) else all.add(new)
+        tracks = all
+        scope.launch { LyricsRepo.save(context, song.url, all) }
     }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         if (uri != null) runCatching {
@@ -81,10 +85,29 @@ fun LyricsCard(
         }
     }
 
-    val l = lyrics
+    // null while loading; empty lyrics when nothing was found
+    val l = tracks?.let { it.getOrNull(tab) ?: Lyrics() }
     val lines = l?.lines.orEmpty()
     val active = lines.indexOfLast { it.timeMs + (l?.offsetMs ?: 0) <= now }
     val color = rememberCoverColor(song.thumbnailUrl)
+
+    // Translations for the open tab, filled in line by line while the lyrics page is open
+    val translating = remember(full) { TranslationSettings.enabled(context) }
+    val language = remember(full) { TranslationSettings.target(context) }
+    val texts = remember(l?.synced, l?.plain) {
+        if (lines.isNotEmpty()) lines.map { it.text } else l?.plain.orEmpty().lines()
+    }
+    val translated = remember(texts, language) { mutableStateMapOf<Int, String>() }
+    var offline by remember(texts, language) { mutableStateOf(false) }
+    val translator = remember(language, translating, full) {
+        if (translating && full) LyricsTranslator(language) else null
+    }
+    DisposableEffect(translator) { onDispose { translator?.close() } }
+    LaunchedEffect(translator, texts) {
+        if (translator != null) texts.forEachIndexed { i, text ->
+            translator.translate(text) { offline = true }?.let { translated[i] = it }
+        }
+    }
 
     @Composable
     fun Tools() = Row {
@@ -138,22 +161,31 @@ fun LyricsCard(
                     Box {
                         IconButton(onClick = { menu = true }) { Icon(Icons.Filled.MoreVert, "More", tint = Color.White) }
                         DropdownMenu(menu, { menu = false }) {
-                            fun nudge(ms: Long) { l?.let { use(it.copy(offsetMs = it.offsetMs + ms)) } }
-                            DropdownMenuItem({ Text("Search lyrics") }, { menu = false; searching = true })
-                            DropdownMenuItem({ Text("Import .lrc") }, { menu = false; picker.launch("*/*") })
-                            DropdownMenuItem({ Text("Show lyrics 5s sooner") }, { nudge(-5000) })
-                            DropdownMenuItem({ Text("Show lyrics 5s later") }, { nudge(5000) })
-                            DropdownMenuItem({ Text("Offset ${(l?.offsetMs ?: 0) / 1000}s • ${l?.source.orEmpty()}") },
-                                { }, enabled = false)
+                            DropdownMenuItem({ Text("Source: ${l?.source.orEmpty()}") }, { }, enabled = false)
                         }
+                    }
+                }
+                // One tab per song in a mashup
+                if (tracks.orEmpty().size > 1) ScrollableTabRow(
+                    selectedTabIndex = tab.coerceAtMost(tracks.orEmpty().lastIndex), containerColor = Color.Transparent,
+                    contentColor = Color.White, edgePadding = 20.dp
+                ) {
+                    tracks.orEmpty().forEachIndexed { i, track ->
+                        Tab(tab == i, onClick = { tab = i }, text = { Text(track.label, maxLines = 1) })
                     }
                 }
                 LazyColumn(Modifier.weight(1f).fillMaxWidth().padding(horizontal = 20.dp), list,
                     contentPadding = PaddingValues(vertical = 24.dp)) {
-                    if (l == null || lines.isEmpty()) item {
-                        Text(if (l == null) "Looking for lyrics..." else l.plain.ifEmpty { "No synced lyrics available" },
+                    if (l == null || l.isEmpty) item {
+                        Text(if (l == null) "Looking for lyrics..." else "No synced lyrics available",
                             color = Color.White, fontSize = 22.sp, lineHeight = 34.sp, fontWeight = FontWeight.Bold)
-                        if (l != null && l.isEmpty) Tools()
+                        if (l != null) Tools()
+                    } else if (lines.isEmpty()) itemsIndexed(texts) { i, text ->
+                        Column(Modifier.padding(vertical = 3.dp)) {
+                            Text(text, color = Color.White, fontSize = 22.sp, lineHeight = 30.sp,
+                                fontWeight = FontWeight.Bold)
+                            translated[i]?.let { Text(it, color = Color.White.copy(alpha = 0.7f), fontSize = 16.sp) }
+                        }
                     }
                     itemsIndexed(lines) { i, line ->
                         val tone by animateColorAsState(
@@ -162,22 +194,46 @@ fun LyricsCard(
                         val zoom by animateFloatAsState(
                             if (i == active) 1.15f else 1f,
                             spring(dampingRatio = 0.7f, stiffness = Spring.StiffnessLow), label = "zoom")
-                        Text(line.text.ifEmpty { "♪" },
-                            // Narrower than the screen, so the zoomed line isn't cut off
-                            Modifier.fillMaxWidth(0.86f).graphicsLayer {
-                                scaleX = zoom
-                                scaleY = zoom
-                                transformOrigin = TransformOrigin(0f, 0.5f)
-                            }.clickable {
-                                val target = (line.timeMs + (l?.offsetMs ?: 0)).coerceAtLeast(0)
-                                onSeek(target)
-                                now = target
-                            }.padding(vertical = 10.dp),
-                            color = tone, fontSize = 24.sp, lineHeight = 30.sp, fontWeight = FontWeight.Bold)
+                        Column {
+                            Text(line.text.ifEmpty { "♪" },
+                                // Narrower than the screen, so the zoomed line isn't cut off
+                                Modifier.fillMaxWidth(0.86f).graphicsLayer {
+                                    scaleX = zoom
+                                    scaleY = zoom
+                                    transformOrigin = TransformOrigin(0f, 0.5f)
+                                }.clickable {
+                                    val target = (line.timeMs + (l?.offsetMs ?: 0)).coerceAtLeast(0)
+                                    onSeek(target)
+                                    now = target
+                                }.padding(vertical = 10.dp),
+                                color = tone, fontSize = 24.sp, lineHeight = 30.sp, fontWeight = FontWeight.Bold)
+                            translated[i]?.let {
+                                Text(it, Modifier.fillMaxWidth(0.86f).padding(bottom = 6.dp),
+                                    color = tone.copy(alpha = tone.alpha * 0.8f), fontSize = 16.sp)
+                            }
+                        }
                     }
                 }
                 val total = (seconds * 1000).coerceAtLeast(1)
                 Column(Modifier.padding(horizontal = 20.dp)) {
+                    if (offline) Text("Connect to the internet once to download the translation model.",
+                        color = Color.White, fontSize = 12.sp)
+                    // Google asks apps to say where translations come from
+                    else if (translated.isNotEmpty()) Text("Translated by Google",
+                        color = Color.White.copy(alpha = 0.7f), fontSize = 11.sp)
+                    // Line up the words with edits that have their own intro
+                    if (l != null && lines.isNotEmpty()) Row(
+                        Modifier.fillMaxWidth(), Arrangement.Center, Alignment.CenterVertically
+                    ) {
+                        TextButton(onClick = { use(l.copy(offsetMs = l.offsetMs - 500)) }) {
+                            Text("−0.5s", color = Color.White, fontWeight = FontWeight.Bold)
+                        }
+                        Text("Delay %+.1fs".format(l.offsetMs / 1000f), color = Color.White.copy(alpha = 0.7f),
+                            fontSize = 12.sp)
+                        TextButton(onClick = { use(l.copy(offsetMs = l.offsetMs + 500)) }) {
+                            Text("+0.5s", color = Color.White, fontWeight = FontWeight.Bold)
+                        }
+                    }
                     Slider(
                         value = now.coerceIn(0, total).toFloat(),
                         onValueChange = { now = it.toLong(); onSeek(now) },

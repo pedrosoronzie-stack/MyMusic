@@ -990,6 +990,7 @@ fun MusicPlayerApp() {
                                         Spacer(modifier = Modifier.height(8.dp))
 
                                         // Spotify-style Home Filter Bar: All | Music | Podcasts | Audiobooks
+                                        var showTogether by remember { mutableStateOf(false) }
                                         LazyRow(
                                             modifier = Modifier.fillMaxWidth(),
                                             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -1014,7 +1015,27 @@ fun MusicPlayerApp() {
                                                     )
                                                 }
                                             }
+                                            item {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .height(36.dp)
+                                                        .clip(RoundedCornerShape(50))
+                                                        // Green while you're in a room
+                                                        .background(if (ListenTogetherManager.instance.roomCode != null) SpotifyGreen else SurfaceDark)
+                                                        .clickable { showTogether = true }
+                                                        .padding(horizontal = 16.dp),
+                                                    contentAlignment = Alignment.Center
+                                                ) {
+                                                    Text(
+                                                        text = "Listen Together",
+                                                        color = if (ListenTogetherManager.instance.roomCode != null) Color.Black else Color.White,
+                                                        fontSize = 13.sp,
+                                                        fontWeight = FontWeight.Medium
+                                                    )
+                                                }
+                                            }
                                         }
+                                        if (showTogether) ListenTogetherDialog { showTogether = false }
 
                                         if (isLoadingHome && homeChartsSongs.isEmpty()) {
                                             LinearProgressIndicator(

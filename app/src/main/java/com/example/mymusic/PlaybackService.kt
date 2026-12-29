@@ -164,6 +164,7 @@ class PlaybackService : MediaSessionService() {
             override fun run() {
                 val now = SystemClock.elapsedRealtime()
                 PresenceManager.update(this@PlaybackService, active)
+                ListenTogetherManager.instance.bind(active)
                 // Someone logged in or out: stop the other person's music
                 val current = libraryName(this@PlaybackService)
                 if (current != library) {
@@ -277,6 +278,7 @@ class PlaybackService : MediaSessionService() {
 
     override fun onDestroy() {
         PresenceManager.stop()
+        ListenTogetherManager.instance.unbind()
         ticker?.let { Handler(Looper.getMainLooper()).removeCallbacks(it) }
         mediaSession?.release()
         mediaSession = null

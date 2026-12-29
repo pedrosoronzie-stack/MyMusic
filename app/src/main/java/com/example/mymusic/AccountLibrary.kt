@@ -56,5 +56,5 @@ fun PerAccount(content: @Composable () -> Unit) {
         account.registerOnSharedPreferenceChangeListener(listener)
         onDispose { account.unregisterOnSharedPreferenceChangeListener(listener) }
     }
-    key(current) { content() }
+    key(current) { CloudGate(content) }
 }

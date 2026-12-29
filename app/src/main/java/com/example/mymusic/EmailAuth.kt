@@ -58,6 +58,7 @@ fun authError(e: Exception?): String = when (e) {
 
 /** Signs out everywhere. Presence goes offline first, while we are still allowed to write it. */
 fun signOut(context: Context) {
+    ListenTogetherManager.instance.leave()
     PresenceManager.stop()
     runCatching { FirebaseAuth.getInstance().signOut() }
     // Show the login screen again, and turn download syncing back off

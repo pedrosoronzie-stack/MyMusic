@@ -1,5 +1,10 @@
 package com.example.mymusic
 
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.PointerInputChange
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import androidx.compose.ui.zIndex
@@ -212,7 +217,9 @@ fun CollectionScreen(
     }
     val index = shown.indexOfFirst { it.url == currentUrl }
     val playingHere = index >= 0 && NowPlaying.playing
-    val canDrag = reordering && onReorder != null && sort == "Custom order" && !Selection.active
+    // Downloads: hold a song and move it. Other pages: tap "Reorder" and drag the handle
+    val canDrag = (downloads || reordering) && onReorder != null && sort == "Custom order" && !Selection.active
+    val haptic = LocalHapticFeedback.current
 
     // In reorder mode, drag the handle on a row
     val latest by rememberUpdatedState(songs)
@@ -221,112 +228,129 @@ fun CollectionScreen(
     var rowHeight by remember { mutableIntStateOf(1) }
     val list = rememberLazyListState()
     val scope = rememberCoroutineScope()
-    val top = rememberCoverColor(songs.firstOrNull()?.thumbnailUrl)
+    // Liked Songs is always blue, like Spotify. Other pages follow the first cover
+    val cover = rememberCoverColor(songs.firstOrNull()?.thumbnailUrl)
+    val top = if (title == "Liked Songs") Color(0xFF2E3C8F) else cover
 
-    SelectableList(shown)
-    LazyColumn(Modifier.fillMaxSize(), list, contentPadding = PaddingValues(bottom = 16.dp + LocalBarHeight.current)) {
-        item {
-            Column(Modifier.background(Brush.verticalGradient(listOf(top, Color(0xFF121212))))
-                .fillMaxWidth().padding(16.dp)) {
-                IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back", tint = Color.White) }
-                Text(title, Modifier.padding(top = 20.dp), color = Color.White, fontSize = 26.sp,
-                    fontWeight = FontWeight.ExtraBold)
-                SongSummary(songs.size) {
-                    if (index >= 0) "${clock(leftInSongMs() / 1000 + lengths.drop(index + 1).sum())} left"
-                    else clock(lengths.sum())
-                }
-                Row(Modifier.fillMaxWidth().padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    if (downloads) {
-                        if (missing.isNotEmpty()) OutlinedButton(onClick = { onRestore(missing) }) {
-                            Icon(Icons.Filled.ArrowCircleDown, null, Modifier.padding(end = 8.dp), tint = Color.White)
-                            Text("Download all (${missing.size})", color = Color.White)
+    var query by remember(title) { mutableStateOf("") }
+    // Searching only hides rows. Playing still uses the whole list
+    val visible = if (query.isBlank()) shown else shown.filter { it.matches(query) }
+    SelectableList(visible)
+    PullToSearch(query, { query = it }, "Find in $title") { searchBox ->
+        LazyColumn(Modifier.fillMaxSize(), list, contentPadding = PaddingValues(bottom = 16.dp + LocalBarHeight.current)) {
+            item {
+                Column(Modifier.background(Brush.verticalGradient(listOf(top, Color(0xFF121212))))
+                    .fillMaxWidth().padding(16.dp)) {
+                    RoundButton(Icons.AutoMirrored.Filled.ArrowBack, "Back", onBack)
+                    searchBox()
+                    Text(title, Modifier.padding(top = 32.dp, bottom = 6.dp), color = Color.White, fontSize = 26.sp,
+                        fontWeight = FontWeight.ExtraBold)
+                    SongSummary(songs.size) {
+                        if (index >= 0) "${clock(leftInSongMs() / 1000 + lengths.drop(index + 1).sum())} left"
+                        else clock(lengths.sum())
+                    }
+                    Row(Modifier.fillMaxWidth().padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        if (downloads) {
+                            if (missing.isNotEmpty()) OutlinedButton(onClick = { onRestore(missing) }) {
+                                Icon(Icons.Filled.ArrowCircleDown, null, Modifier.padding(end = 8.dp), tint = Color.White)
+                                Text("Download all (${missing.size})", color = Color.White)
+                            }
+                        } else IconButton(onClick = onDownloadAll) {
+                            Icon(Icons.Filled.ArrowCircleDown, "Download all",
+                                tint = if (allSaved) Color(0xFF1DB954) else Color.LightGray)
                         }
-                    } else IconButton(onClick = onDownloadAll) {
-                        Icon(Icons.Filled.ArrowCircleDown, "Download all",
-                            tint = if (allSaved) Color(0xFF1DB954) else Color.LightGray)
+                        Spacer(Modifier.weight(1f))
+                        IconButton(onClick = onShuffle, enabled = songs.isNotEmpty()) {
+                            Icon(Icons.Filled.Shuffle, "Shuffle play", tint = Color(0xFF1DB954))
+                        }
+                        IconButton(
+                            onClick = { if (index >= 0) onTogglePlay() else shown.firstOrNull()?.let { onPlay(it, shown) } },
+                            modifier = Modifier.size(56.dp)
+                        ) {
+                            Icon(if (playingHere) Icons.Filled.PauseCircle else Icons.Filled.PlayCircle, "Play",
+                                Modifier.size(56.dp), tint = Color(0xFF1DB954))
+                        }
                     }
-                    Spacer(Modifier.weight(1f))
-                    IconButton(onClick = onShuffle, enabled = songs.isNotEmpty()) {
-                        Icon(Icons.Filled.Shuffle, "Shuffle play", tint = Color(0xFF1DB954))
-                    }
-                    IconButton(
-                        onClick = { if (index >= 0) onTogglePlay() else shown.firstOrNull()?.let { onPlay(it, shown) } },
-                        modifier = Modifier.size(56.dp)
-                    ) {
-                        Icon(if (playingHere) Icons.Filled.PauseCircle else Icons.Filled.PlayCircle, "Play",
-                            Modifier.size(56.dp), tint = Color(0xFF1DB954))
-                    }
-                }
-                Row(Modifier.horizontalScroll(rememberScrollState()), Arrangement.spacedBy(8.dp)) {
-                    if (onAdd != null) ActionChip(Icons.Filled.Add, "Add", onAdd)
-                    Box {
-                        ActionChip(Icons.Filled.SwapVert, "Sort") { sortMenu = true }
-                        DropdownMenu(sortMenu, { sortMenu = false }) {
-                            listOf("Custom order", "Title", "Artist").forEach { option ->
-                                DropdownMenuItem({ Text(if (option == sort) "✓ $option" else option) },
-                                    { sort = option; sortMenu = false })
+                    Row(Modifier.horizontalScroll(rememberScrollState()), Arrangement.spacedBy(8.dp)) {
+                        if (onAdd != null) ActionChip(Icons.Filled.Add, "Add", onAdd)
+                        Box {
+                            ActionChip(Icons.Filled.SwapVert, "Sort") { sortMenu = true }
+                            DropdownMenu(sortMenu, { sortMenu = false }) {
+                                listOf("Custom order", "Title", "Artist").forEach { option ->
+                                    DropdownMenuItem({ Text(if (option == sort) "✓ $option" else option) },
+                                        { sort = option; sortMenu = false })
+                                }
                             }
                         }
-                    }
-                    ActionChip(Icons.Filled.Checklist, "Select") { reordering = false; Selection.start() }
-                    if (onReorder != null) ActionChip(
-                        if (reordering) Icons.Filled.Check else Icons.Filled.DragHandle,
-                        if (reordering) "Done" else "Reorder"
-                    ) {
-                        sort = "Custom order"
-                        reordering = !reordering
+                        ActionChip(Icons.Filled.Checklist, "Select") { reordering = false; Selection.start() }
+                        if (onReorder != null && !downloads) ActionChip(
+                            if (reordering) Icons.Filled.Check else Icons.Filled.DragHandle,
+                            if (reordering) "Done" else "Reorder"
+                        ) {
+                            sort = "Custom order"
+                            reordering = !reordering
+                        }
                     }
                 }
             }
-        }
-        if (songs.isEmpty()) item { Text("Nothing here yet", Modifier.padding(16.dp), color = Color.Gray) }
-        items(shown, key = { it.url }) { song ->
-            val percent = Downloads.progress[song.url]
-            val drag = if (!canDrag) Modifier else Modifier.pointerInput(song.url) {
-                detectDragGestures(
-                    onDragStart = { dragged = song.url; offset = 0f },
-                    onDragEnd = { dragged = null },
-                    onDragCancel = { dragged = null }
-                ) { change, amount ->
-                    change.consume()
-                    offset += amount.y
-                    val from = latest.indexOfFirst { it.url == song.url }
-                    val to = if (offset > rowHeight / 2) from + 1 else if (offset < -rowHeight / 2) from - 1 else from
-                    if (from >= 0 && to != from && to in latest.indices) {
-                        onReorder?.invoke(latest.toMutableList().apply { add(to, removeAt(from)) })
-                        offset += if (to > from) -rowHeight.toFloat() else rowHeight.toFloat()
+            if (songs.isEmpty()) item { Text("Nothing here yet", Modifier.padding(16.dp), color = Color.Gray) }
+            if (query.isNotBlank() && visible.isEmpty()) item { Text("No matches", Modifier.padding(16.dp), color = Color.Gray) }
+            items(visible, key = { it.url }) { song ->
+                val percent = Downloads.progress[song.url]
+                val drag = if (!canDrag || query.isNotBlank()) Modifier else Modifier.pointerInput(song.url) {
+                    val start: (Offset) -> Unit = {
+                        if (downloads) haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        dragged = song.url
+                        offset = 0f
                     }
-                    // Scroll when dragged near the top or bottom edge
-                    val info = list.layoutInfo
-                    info.visibleItemsInfo.firstOrNull { it.key == song.url }?.let {
-                        val y = it.offset + offset
-                        val step = if (y < rowHeight) -18f else if (y > info.viewportEndOffset - rowHeight * 3) 18f else 0f
-                        if (step != 0f) scope.launch { offset += list.scrollBy(step) }
+                    val stop = { dragged = null }
+                    val move: (PointerInputChange, Offset) -> Unit = { change, amount ->
+                        change.consume()
+                        offset += amount.y
+                        val from = latest.indexOfFirst { it.url == song.url }
+                        val to = if (offset > rowHeight / 2) from + 1 else if (offset < -rowHeight / 2) from - 1 else from
+                        if (from >= 0 && to != from && to in latest.indices) {
+                            onReorder?.invoke(latest.toMutableList().apply { add(to, removeAt(from)) })
+                            offset += if (to > from) -rowHeight.toFloat() else rowHeight.toFloat()
+                        }
+                        // Scroll when dragged near the top or bottom edge
+                        val info = list.layoutInfo
+                        info.visibleItemsInfo.firstOrNull { it.key == song.url }?.let {
+                            val y = it.offset + offset
+                            val step = if (y < rowHeight) -18f else if (y > info.viewportEndOffset - rowHeight * 3) 18f else 0f
+                            if (step != 0f) scope.launch { offset += list.scrollBy(step) }
+                        }
+                    }
+                    if (downloads) detectDragGesturesAfterLongPress(start, stop, stop, move)
+                    else detectDragGestures(start, stop, stop, move)
+                }
+                Box(Modifier.onSizeChanged { rowHeight = it.height }
+                    .zIndex(if (dragged == song.url) 1f else 0f)
+                    .graphicsLayer { translationY = if (dragged == song.url) offset else 0f }
+                    .background(if (dragged == song.url) Color(0xFF2A2A2A) else Color.Transparent)
+                    .then(if (downloads) drag else Modifier)) {
+                    TrackRow(song, {
+                        if (canDrag && !downloads && query.isBlank()) Icon(Icons.Filled.DragHandle, "Drag to move", drag.padding(12.dp), tint = Color.Gray)
+                        else if (downloads) {
+                            if (percent != null && percent >= 0) Text("$percent%", color = Color.Gray)
+                            else {
+                                if (!saved(song)) IconButton(onClick = { Downloads.start(context, song) }) {
+                                    Icon(Icons.Filled.Download, "Retry download", tint = Color.White)
+                                }
+                                IconButton(onClick = {
+                                    Downloads.file(context, song.url).delete()
+                                    Downloads.progress.remove(song.url)
+                                    onDelete(song)
+                                }) { Icon(Icons.Filled.Delete, "Delete", tint = Color.Gray) }
+                            }
+                        } else IconButton(onClick = { onOptions(song) }) {
+                            Icon(Icons.Filled.MoreVert, "Options", tint = Color.Gray)
+                        }
+                    }, holdSelects = !downloads) {
+                        // Letting go after holding a song must not play it
+                        if (dragged != song.url) onPlay(song, shown)
                     }
                 }
-            }
-            Box(Modifier.onSizeChanged { rowHeight = it.height }
-                .zIndex(if (dragged == song.url) 1f else 0f)
-                .graphicsLayer { translationY = if (dragged == song.url) offset else 0f }
-                .background(if (dragged == song.url) Color(0xFF2A2A2A) else Color.Transparent)) {
-                TrackRow(song, {
-                    if (canDrag) Icon(Icons.Filled.DragHandle, "Drag to move", drag.padding(12.dp), tint = Color.Gray)
-                    else if (downloads) {
-                        if (percent != null && percent >= 0) Text("$percent%", color = Color.Gray)
-                        else {
-                            if (!saved(song)) IconButton(onClick = { Downloads.start(context, song) }) {
-                                Icon(Icons.Filled.Download, "Retry download", tint = Color.White)
-                            }
-                            IconButton(onClick = {
-                                Downloads.file(context, song.url).delete()
-                                Downloads.progress.remove(song.url)
-                                onDelete(song)
-                            }) { Icon(Icons.Filled.Delete, "Delete", tint = Color.Gray) }
-                        }
-                    } else IconButton(onClick = { onOptions(song) }) {
-                        Icon(Icons.Filled.MoreVert, "Options", tint = Color.Gray)
-                    }
-                }) { onPlay(song, shown) }
             }
         }
     }

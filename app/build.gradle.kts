@@ -60,6 +60,10 @@ dependencies {
     implementation("com.google.firebase:firebase-database")
     implementation("com.google.firebase:firebase-auth")
 
+    // On-device lyrics translation
+    implementation("com.google.mlkit:translate:17.0.3")
+    implementation("com.google.mlkit:language-id:17.0.6")
+
     // Google account sign-in
     implementation("com.google.android.gms:play-services-auth:21.3.0")
 

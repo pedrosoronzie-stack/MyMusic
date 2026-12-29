@@ -57,8 +57,10 @@ private fun Art(url: String?, modifier: Modifier) =
     AsyncImage(model = url, contentDescription = null, modifier = modifier, contentScale = ContentScale.Crop)
 
 @Composable
-fun TrackRow(song: SongItem, icon: @Composable () -> Unit, onClick: () -> Unit) {
-    Row(Modifier.fillMaxWidth().songClick(song, onClick).padding(horizontal = 16.dp, vertical = 8.dp),
+fun TrackRow(song: SongItem, icon: @Composable () -> Unit, holdSelects: Boolean = true, onClick: () -> Unit) {
+    // Downloads uses holding to move songs, so there it only selects after tapping "Select"
+    val click = if (holdSelects || Selection.active) Modifier.songClick(song, onClick) else Modifier.clickable(onClick = onClick)
+    Row(Modifier.fillMaxWidth().then(click).padding(horizontal = 16.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically) {
         Art(song.thumbnailUrl, Modifier.size(48.dp).clip(RoundedCornerShape(4.dp)))
         Column(Modifier.weight(1f).padding(horizontal = 12.dp)) {
@@ -127,56 +129,62 @@ fun PlaylistDetail(
         }
     }
 
-    SelectableList(playlist.songs)
-    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 16.dp + LocalBarHeight.current)) {
-        item {
-            Column(Modifier.background(Brush.verticalGradient(listOf(rememberCoverColor(playlist.cover ?: playlist.songs.firstOrNull()?.thumbnailUrl), Color(0xFF121212))))
-                .padding(16.dp)) {
-                Row(Modifier.fillMaxWidth(), Arrangement.SpaceBetween) {
-                    RoundButton(Icons.AutoMirrored.Filled.ArrowBack, "Back", onBack)
-                    RoundButton(Icons.Filled.MoreVert, "More") { menu = true }
-                }
-                Spacer(Modifier.height(16.dp))
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Box(Modifier.clickable { pickCover() }) { PlaylistCover(playlist.songs, 128.dp, playlist.cover) }
-                    Column(Modifier.padding(start = 16.dp)) {
-                        Text(playlist.name, color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold, maxLines = 2)
-                        Spacer(Modifier.height(8.dp))
-                        TextButton(onClick = { renaming = true }) { Text("Change", color = Color.White) }
+    var query by remember(playlist.id) { mutableStateOf("") }
+    val visible = if (query.isBlank()) playlist.songs else playlist.songs.filter { it.matches(query) }
+    SelectableList(visible)
+    PullToSearch(query, { query = it }, "Find in playlist") { searchBox ->
+        LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 16.dp + LocalBarHeight.current)) {
+            item {
+                Column(Modifier.background(Brush.verticalGradient(listOf(rememberCoverColor(playlist.cover ?: playlist.songs.firstOrNull()?.thumbnailUrl), Color(0xFF121212))))
+                    .padding(16.dp)) {
+                    Row(Modifier.fillMaxWidth(), Arrangement.SpaceBetween) {
+                        RoundButton(Icons.AutoMirrored.Filled.ArrowBack, "Back", onBack)
+                        RoundButton(Icons.Filled.MoreVert, "More") { menu = true }
                     }
-                }
-                Row(Modifier.fillMaxWidth().padding(top = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-                    IconButton(onClick = { share() }) { Icon(Icons.Filled.Share, "Share", tint = Color.LightGray) }
-                    Text("${playlist.songs.size} songs", color = Color.LightGray, fontSize = 13.sp)
-                    Spacer(Modifier.weight(1f))
-                    if (playlist.songs.isNotEmpty()) {
-                        IconButton(onClick = onShuffle) { Icon(Icons.Filled.Shuffle, "Shuffle play", tint = green) }
-                        IconButton(onClick = { onPlay(playlist.songs.first(), playlist.songs) }) {
-                            Icon(Icons.Filled.PlayCircle, "Play", Modifier.size(48.dp), tint = green)
+                    searchBox()
+                    Spacer(Modifier.height(16.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Box(Modifier.clickable { pickCover() }) { PlaylistCover(playlist.songs, 128.dp, playlist.cover) }
+                        Column(Modifier.padding(start = 16.dp)) {
+                            Text(playlist.name, color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold, maxLines = 2)
+                            Spacer(Modifier.height(8.dp))
+                            TextButton(onClick = { renaming = true }) { Text("Change", color = Color.White) }
                         }
                     }
+                    Row(Modifier.fillMaxWidth().padding(top = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                        IconButton(onClick = { share() }) { Icon(Icons.Filled.Share, "Share", tint = Color.LightGray) }
+                        Text("${playlist.songs.size} songs", color = Color.LightGray, fontSize = 13.sp)
+                        Spacer(Modifier.weight(1f))
+                        if (playlist.songs.isNotEmpty()) {
+                            IconButton(onClick = onShuffle) { Icon(Icons.Filled.Shuffle, "Shuffle play", tint = green) }
+                            IconButton(onClick = { onPlay(playlist.songs.first(), playlist.songs) }) {
+                                Icon(Icons.Filled.PlayCircle, "Play", Modifier.size(48.dp), tint = green)
+                            }
+                        }
+                    }
+                    Spacer(Modifier.height(16.dp))
+                    Box(Modifier.fillMaxWidth(), Alignment.Center) { WhitePill("+  Add to this playlist", onAddSongs) }
                 }
-                Spacer(Modifier.height(16.dp))
-                Box(Modifier.fillMaxWidth(), Alignment.Center) { WhitePill("+  Add to this playlist", onAddSongs) }
             }
+            items(visible) { song ->
+                TrackRow(song, {
+                    IconButton(onClick = { onOptions(song) }) { Icon(Icons.Filled.MoreVert, "Options", tint = Color.Gray) }
+                }) { onPlay(song, playlist.songs) }
+            }
+            if (query.isNotBlank() && visible.isEmpty()) item { Text("No matches", Modifier.padding(16.dp), color = Color.Gray) }
+            if (query.isBlank()) item {
+                Text("Recommended Songs", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Bold,
+                    modifier = Modifier.padding(start = 16.dp, top = 24.dp, bottom = 8.dp))
+            }
+            if (query.isBlank()) items(recommended) { song ->
+                TrackRow(song, {
+                    IconButton(onClick = { onAdd(song); recommended = recommended - song }) {
+                        Icon(Icons.Filled.AddCircleOutline, "Add", tint = Color.White)
+                    }
+                }) { onPlay(song, recommended) }
+            }
+            if (query.isBlank()) item { Box(Modifier.fillMaxWidth().padding(top = 12.dp), Alignment.Center) { WhitePill("Refresh") { refresh++ } } }
         }
-        items(playlist.songs) { song ->
-            TrackRow(song, {
-                IconButton(onClick = { onOptions(song) }) { Icon(Icons.Filled.MoreVert, "Options", tint = Color.Gray) }
-            }) { onPlay(song, playlist.songs) }
-        }
-        item {
-            Text("Recommended Songs", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Bold,
-                modifier = Modifier.padding(start = 16.dp, top = 24.dp, bottom = 8.dp))
-        }
-        items(recommended) { song ->
-            TrackRow(song, {
-                IconButton(onClick = { onAdd(song); recommended = recommended - song }) {
-                    Icon(Icons.Filled.AddCircleOutline, "Add", tint = Color.White)
-                }
-            }) { onPlay(song, recommended) }
-        }
-        item { Box(Modifier.fillMaxWidth().padding(top = 12.dp), Alignment.Center) { WhitePill("Refresh") { refresh++ } } }
     }
 
     if (menu) ModalBottomSheet(onDismissRequest = { menu = false }, containerColor = Color(0xFF1F1F1F)) {

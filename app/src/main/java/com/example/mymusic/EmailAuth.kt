@@ -34,7 +34,11 @@ import com.google.firebase.auth.FirebaseUser
 import com.google.firebase.auth.UserProfileChangeRequest
 
 fun authError(e: Exception?): String = when (e) {
-    is FirebaseAuthUserCollisionException -> "That email already has an account. Try logging in."
+    is FirebaseAuthUserCollisionException ->
+        if (e.errorCode == "ERROR_ACCOUNT_EXISTS_WITH_DIFFERENT_CREDENTIAL")
+            "This email uses a different sign-in method. Log in with your password instead."
+        else "That email already has an account. Try logging in."
+    is java.io.IOException -> "No internet connection."
     is FirebaseAuthWeakPasswordException -> "Choose a stronger password."
     is FirebaseAuthInvalidUserException, is FirebaseAuthInvalidCredentialsException -> "Wrong email or password."
     is FirebaseNetworkException -> "No internet connection."
@@ -108,15 +112,28 @@ private fun EmailAuthScreen(
         val task = if (signUp) auth.createUserWithEmailAndPassword(address, password)
         else auth.signInWithEmailAndPassword(address, password)
         task.addOnCompleteListener { done ->
-            val user = if (done.isSuccessful) done.result?.user else null
-            if (user == null) {
+            val result = if (done.isSuccessful) done.result else null
+            val user = result?.user
+            if (result == null || user == null) {
                 busy = false
                 message = authError(done.exception)
-            } else if (signUp) {
-                val username = name.trim()
-                user.updateProfile(UserProfileChangeRequest.Builder().setDisplayName(username).build())
-                    .addOnCompleteListener { saveAccount(context, user, username) }
-            } else saveAccount(context, user, null)
+            } else if (!signUp && user.isEmailVerified) {
+                createUserProfile(result)
+                saveAccount(context, user, null)
+            } else {
+                // Not verified: don't let them in, or Google sign-in would later delete the password
+                fun send() = user.sendEmailVerification().addOnCompleteListener {
+                    auth.signOut()
+                    busy = false
+                    message = if (it.isSuccessful)
+                        "We emailed you a link (check spam). Tap it, then log in here."
+                    else authError(it.exception)
+                }
+                if (signUp) user.updateProfile(
+                    UserProfileChangeRequest.Builder().setDisplayName(name.trim()).build()
+                ).addOnCompleteListener { send() }
+                else send()
+            }
         }
     }
 

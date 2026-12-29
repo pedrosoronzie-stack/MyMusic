@@ -2224,7 +2224,7 @@ fun MusicPlayerApp() {
     }
 
     WelcomeScreen(showProfileDialog) { imported ->
-        playlists = playlists.filterNot { old -> imported.any { it.id == old.id } } + imported
+        playlists = playlists.filterNot { it.id.startsWith("yt_") } + imported
     }
 
     if (showProfileDialog) {
@@ -2234,7 +2234,7 @@ fun MusicPlayerApp() {
             onClearSearches = { recentSearches = emptyList() },
             onClearRecent = { recentSongs = emptyList() },
             onImport = { imported ->
-                playlists = playlists.filterNot { old -> imported.any { it.id == old.id } } +
+                playlists = playlists.filterNot { it.id.startsWith("yt_") } +
                         imported.map { new -> new.copy(cover = playlists.firstOrNull { it.id == new.id }?.cover) }
             },
             onDismiss = { showProfileDialog = false },

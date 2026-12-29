@@ -1,5 +1,6 @@
 package com.example.mymusic
 
+import com.google.firebase.auth.FirebaseAuth
 import kotlin.math.roundToInt
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
@@ -260,6 +261,7 @@ fun SettingsPage(
     var section by remember { mutableStateOf("") }
     var query by remember { mutableStateOf<String?>(null) } // null = search closed
     var equalizer by remember { mutableStateOf(false) }
+    var password by remember { mutableStateOf(false) }
     var charts by remember { mutableStateOf(false) }
     var note by remember { mutableStateOf("") }
 
@@ -276,6 +278,19 @@ fun SettingsPage(
         if (signedIn) {
             row("Account", "Account details", "Username", username.orEmpty())
             row("Account", "Account details", "Email address", email.orEmpty())
+            if (hasPassword()) {
+                row("Account", "Account details", "Password", "••••••••")
+                row("Account", "Manage", "Change password", "Needs your current password",
+                    onClick = { password = true })
+            } else {
+                row("Account", "Account details", "Password", "Not set. You sign in with Google")
+                row("Account", "Manage", "Set a password", "We'll email you a link to create one", onClick = {
+                    FirebaseAuth.getInstance().sendPasswordResetEmail(email.orEmpty()).addOnCompleteListener {
+                        note = if (it.isSuccessful) "Check your email (and spam) for the link. Then log in again."
+                        else authError(it.exception)
+                    }
+                })
+            }
             row("Account", "Manage", "Edit profile", "Name and photo", onClick = { onOpen("edit") })
             row("Account", "Manage", "Sync playlists", "Bring in your YouTube playlists", onClick = { onOpen("account") })
             row("Account", "Manage", "Log out", "Your library stays saved for next time", onClick = onLogOut)
@@ -372,6 +387,7 @@ fun SettingsPage(
         }
     }
     if (equalizer) EqualizerDialog { equalizer = false }
+    if (password) ChangePasswordDialog { password = false }
     if (charts) ChartDialog { charts = false }
 }
 
@@ -383,6 +399,7 @@ fun WelcomeScreen(recheck: Boolean, onImport: (List<UserPlaylist>) -> Unit) {
     val account = remember { context.getSharedPreferences("account", 0) }
     var show by remember { mutableStateOf(!prefs.getBoolean("welcomed", false) && account.getString("name", null) == null) }
     var signUp by remember { mutableStateOf<Boolean?>(null) } // null = closed
+    var google by remember { mutableStateOf(false) }
     LaunchedEffect(recheck) {
         if (!recheck) show = !prefs.getBoolean("welcomed", false) && account.getString("name", null) == null
     }
@@ -401,17 +418,24 @@ fun WelcomeScreen(recheck: Boolean, onImport: (List<UserPlaylist>) -> Unit) {
             Text("All your songs.\nFree on FreeFy.", Modifier.padding(vertical = 24.dp), color = Color.White,
                 fontSize = 28.sp, lineHeight = 34.sp, fontWeight = FontWeight.ExtraBold, textAlign = TextAlign.Center)
             Spacer(Modifier.weight(1f))
-            Button(onClick = { signUp = true }, Modifier.fillMaxWidth().height(52.dp),
+            Button(onClick = { google = true }, Modifier.fillMaxWidth().height(52.dp),
+                colors = ButtonDefaults.buttonColors(Color.White, Color.Black)) {
+                Text("G", color = Color(0xFF4285F4), fontSize = 20.sp, fontWeight = FontWeight.Black)
+                Text("  Continue with Google", fontWeight = FontWeight.Bold)
+            }
+            Button(onClick = { signUp = true }, Modifier.fillMaxWidth().padding(top = 12.dp).height(52.dp),
                 colors = ButtonDefaults.buttonColors(green, Color.Black)) {
-                Text("Sign up free", fontWeight = FontWeight.Bold)
+                Text("Sign up with email", fontWeight = FontWeight.Bold)
             }
             OutlinedButton(onClick = { signUp = false }, Modifier.fillMaxWidth().padding(top = 12.dp).height(52.dp)) {
-                Text("Log in", color = Color.White, fontWeight = FontWeight.Bold)
+                Text("Log in with email", color = Color.White, fontWeight = FontWeight.Bold)
             }
             TextButton(onClick = ::done) { Text("Continue as guest", color = Color.Gray) }
             Spacer(Modifier.height(32.dp))
         }
     }
+    if (google) AccountDialog(onDismiss = { google = false }, onImport = onImport,
+        onGuest = { google = false; done() }, startGoogle = true)
     signUp?.let { start ->
         AuthFlow(start, onImport, onGuest = { signUp = null; done() }, onClose = { signUp = null })
     }

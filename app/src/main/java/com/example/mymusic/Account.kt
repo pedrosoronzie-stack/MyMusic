@@ -12,7 +12,9 @@ import androidx.compose.material.icons.Icons
 import android.app.Activity
 import android.content.Context
 import android.widget.Toast
+import com.google.firebase.auth.AuthResult
 import com.google.firebase.auth.FirebaseAuth
+import com.google.android.gms.common.api.ApiException
 import com.google.firebase.auth.GoogleAuthProvider
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
@@ -63,7 +65,12 @@ private fun JSONObject.items(): List<JSONObject> {
 // First 25 playlists, 50 songs each
 private suspend fun youtubePlaylists(token: String): List<UserPlaylist> {
     val api = "https://www.googleapis.com/youtube/v3"
-    return get("$api/playlists?part=snippet&mine=true&maxResults=25", token).items().map { list ->
+    val mine = try {
+        get("$api/playlists?part=snippet&mine=true&maxResults=25", token).items()
+    } catch (e: IllegalStateException) {
+        if (e.message == "Google returned 404") emptyList() else throw e
+    }
+    return mine.map { list ->
         val id = list.getString("id")
         val entries = get("$api/playlistItems?part=snippet&maxResults=50&playlistId=$id", token).items()
         // playlistItems can't filter by category, so ask videos.list which of these are Music (10)
@@ -91,12 +98,18 @@ private suspend fun youtubePlaylists(token: String): List<UserPlaylist> {
 }
 
 // Gives Firebase the same Google login, so presence and security rules know who this is
-private suspend fun firebaseGoogle(token: String) = suspendCancellableCoroutine<Unit> { waiting ->
+private suspend fun firebaseGoogle(token: String) = suspendCancellableCoroutine<AuthResult> { waiting ->
     FirebaseAuth.getInstance().signInWithCredential(GoogleAuthProvider.getCredential(null, token))
         .addOnCompleteListener {
-            if (it.isSuccessful) waiting.resume(Unit)
+            if (it.isSuccessful) waiting.resume(it.result)
             else waiting.resumeWithException(it.exception ?: Exception("Unknown error"))
         }
+}
+
+private fun googleError(e: Throwable): String = when ((e as? ApiException)?.statusCode) {
+    16 -> "Google sign-in was cancelled."
+    7 -> "No internet connection."
+    else -> "Google sign-in failed: ${e.message}"
 }
 
 @Composable
@@ -123,7 +136,18 @@ fun AccountDialog(
                 val me = get("https://www.googleapis.com/oauth2/v3/userinfo", token)
                 // Someone logged in with email keeps that account and only borrows the playlists
                 val emailUser = prefs.getString("provider", null) == "email"
-                if (!emailUser) firebaseGoogle(token)
+                // Never pull another account's playlists into this one
+                val signedInAs = prefs.getString("email", null)
+                check(signedInAs.isNullOrEmpty() || me.optString("email").equals(signedInAs, ignoreCase = true)) {
+                    "Google used a different account, so nothing was synced."
+                }
+                // No half-logins: if Firebase says no, stop here so there's only ever one account
+                // An existing account keeps its own name and photo; Google's are only for new ones
+                val saved = if (emailUser) null else {
+                    val result = firebaseGoogle(token)
+                    createUserProfile(result)
+                    result.user?.uid?.let { savedProfile(it) }
+                }
                 var syncError: String? = null
                 // Fetch before saving the account: saving rebuilds the app and would stop this
                 val lists = try {
@@ -136,26 +160,33 @@ fun AccountDialog(
                 }
                 val before = prefs.getString("email", null)
                 if (!emailUser) {
-                    name = me.optString("name", "Google user")
+                    name = saved?.first ?: me.optString("name", "Google user")
                     email = me.optString("email")
-                    photo = me.optString("picture")
+                    photo = if (saved != null) saved.second.ifEmpty { null } else me.optString("picture")
                     prefs.edit().putString("name", name).putString("email", email)
                         .putString("photo", photo).apply()
                 }
-                if (prefs.getString("email", null) == before) onImport(lists)
-                else {
-                    // The account changed, so save the playlists straight into its library
-                    val store = LibraryStore(context)
-                    store.savePlaylists(store.playlists().filterNot { old -> lists.any { it.id == old.id } } + lists)
+                // Only after a successful fetch: synced playlists then mirror this account exactly
+                if (syncError == null) {
+                    if (prefs.getString("email", null) == before) onImport(lists)
+                    else {
+                        // The account changed, so save the playlists straight into its library
+                        val store = LibraryStore(context)
+                        store.savePlaylists(store.playlists().filterNot { it.id.startsWith("yt_") } + lists)
+                    }
                 }
-                if (syncError == null) "Synced ${lists.size} playlists to your Library."
+                if (syncError == null && lists.isEmpty()) "No YouTube playlists on this account."
+                else if (syncError == null) "Synced ${lists.size} playlists to your Library."
                 else "Signed in, but playlists couldn't sync: $syncError".also {
                     Toast.makeText(context.applicationContext, it, Toast.LENGTH_LONG).show()
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                "Google sign-in failed: ${authError(e)}"
+                // Show Firebase's own reason; it isn't about a password here
+                "Google sign-in failed: " +
+                        if (e is com.google.firebase.auth.FirebaseAuthInvalidCredentialsException) e.message
+                        else authError(e)
             }
         }
     }
@@ -166,7 +197,7 @@ fun AccountDialog(
         try {
             load(client.getAuthorizationResultFromIntent(result.data).accessToken)
         } catch (e: Exception) {
-            status = "Sign-in failed: ${e.message}"
+            status = googleError(e)
         }
     }
 
@@ -183,21 +214,21 @@ fun AccountDialog(
                         consent.launch(IntentSenderRequest.Builder(pending.intentSender).build())
                     } else load(result.accessToken)
                 }
-                .addOnFailureListener { status = "Sign-in failed: ${it.message}" }
-        }.onFailure { status = "Sign-in failed: ${it.message}" }
+                .addOnFailureListener { status = googleError(it) }
+        }.onFailure { status = googleError(it) }
     }
 
     val chooser = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
         val chosen = result.data?.getStringExtra(AccountManager.KEY_ACCOUNT_NAME)
-        if (chosen != null) authorize(chosen)
+        if (chosen != null) authorize(chosen) else status = "Google sign-in was cancelled."
     }
 
     fun signIn() {
         val current = prefs.getString("email", null)
-        // Syncing again keeps your Google account; a new login always asks which one
-        if (!current.isNullOrEmpty() && prefs.getString("provider", null) != "email") authorize(current)
+        // Logged in: only that account, no picker. Signed out: ask which one.
+        if (!current.isNullOrEmpty()) authorize(current)
         else runCatching { chooser.launch(
             AccountPicker.newChooseAccountIntent(
                 AccountPicker.AccountChooserOptions.Builder()

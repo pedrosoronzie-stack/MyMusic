@@ -52,6 +52,14 @@ class LibraryStore(context: Context) {
             .put("songs", JSONArray(it.songs.map(::toJson)))
     })
 
+    /** Video ids YouTube had at the last sync, per playlist. */
+    fun youtubeSeen(): Map<String, Set<String>> = array("youtubeSeen").associate {
+        val ids = it.getJSONArray("ids")
+        it.getString("id") to List(ids.length()) { i -> ids.getString(i) }.toSet()
+    }
+    fun saveYoutubeSeen(seen: Map<String, Set<String>>) = put("youtubeSeen",
+        seen.map { JSONObject().put("id", it.key).put("ids", JSONArray(it.value.toList())) })
+
     fun savePosition(url: String, ms: Long) =
         prefs.edit().putString("lastUrl", url).putLong("lastPosition", ms).apply()
     fun lastUrl() = prefs.getString("lastUrl", null)

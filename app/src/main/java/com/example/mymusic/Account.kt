@@ -40,62 +40,7 @@ import coil3.compose.AsyncImage
 import com.google.android.gms.auth.api.identity.AuthorizationRequest
 import com.google.android.gms.auth.api.identity.Identity
 import com.google.android.gms.common.api.Scope
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
-import okhttp3.OkHttpClient
-import okhttp3.Request
-import org.json.JSONObject
-
-private val http = OkHttpClient()
-
-private suspend fun get(url: String, token: String) = withContext(Dispatchers.IO) {
-    val request = Request.Builder().url(url).header("Authorization", "Bearer $token").build()
-    http.newCall(request).execute().use {
-        if (!it.isSuccessful) error("Google returned ${it.code}")
-        JSONObject(it.body!!.string())
-    }
-}
-
-private fun JSONObject.items(): List<JSONObject> {
-    val a = optJSONArray("items") ?: return emptyList()
-    return List(a.length()) { a.getJSONObject(it) }
-}
-
-// First 25 playlists, 50 songs each
-private suspend fun youtubePlaylists(token: String): List<UserPlaylist> {
-    val api = "https://www.googleapis.com/youtube/v3"
-    val mine = try {
-        get("$api/playlists?part=snippet&mine=true&maxResults=25", token).items()
-    } catch (e: IllegalStateException) {
-        if (e.message == "Google returned 404") emptyList() else throw e
-    }
-    return mine.map { list ->
-        val id = list.getString("id")
-        val entries = get("$api/playlistItems?part=snippet&maxResults=50&playlistId=$id", token).items()
-        // playlistItems can't filter by category, so ask videos.list which of these are Music (10)
-        val ids = entries.map { it.getJSONObject("snippet").getJSONObject("resourceId").optString("videoId") }
-        val music = if (ids.isEmpty()) emptySet() else
-            get("$api/videos?part=snippet&id=${ids.joinToString(",")}", token).items()
-                .filter { it.getJSONObject("snippet").optString("categoryId") == "10" }
-                .map { it.getString("id") }.toSet()
-        val songs = entries
-            .filter { it.getJSONObject("snippet").getJSONObject("resourceId").optString("videoId") in music }
-            .mapNotNull { item ->
-                val s = item.getJSONObject("snippet")
-                val channel = s.optString("videoOwnerChannelTitle")
-                if (channel.isEmpty()) return@mapNotNull null // deleted or private
-                SongItem(
-                    s.getString("title"),
-                    channel.removeSuffix(" - Topic"),
-                    "https://www.youtube.com/watch?v=" + s.getJSONObject("resourceId").getString("videoId"),
-                    s.optJSONObject("thumbnails")?.optJSONObject("medium")?.optString("url"),
-                    0L
-                )
-            }
-        UserPlaylist("yt_$id", list.getJSONObject("snippet").getString("title"), songs)
-    }
-}
 
 // Gives Firebase the same Google login, so presence and security rules know who this is
 private suspend fun firebaseGoogle(token: String) = suspendCancellableCoroutine<AuthResult> { waiting ->
@@ -166,13 +111,13 @@ fun AccountDialog(
                     prefs.edit().putString("name", name).putString("email", email)
                         .putString("photo", photo).apply()
                 }
-                // Only after a successful fetch: synced playlists then mirror this account exactly
+                // Only after a successful fetch: merge, keeping songs added in the app
                 if (syncError == null) {
                     if (prefs.getString("email", null) == before) onImport(lists)
                     else {
                         // The account changed, so save the playlists straight into its library
                         val store = LibraryStore(context)
-                        store.savePlaylists(store.playlists().filterNot { it.id.startsWith("yt_") } + lists)
+                        store.savePlaylists(applyYouTube(store, store.playlists(), lists, restoreDeleted = true))
                     }
                 }
                 if (syncError == null && lists.isEmpty()) "No YouTube playlists on this account."

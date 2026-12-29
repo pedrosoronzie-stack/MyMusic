@@ -47,6 +47,7 @@ import androidx.compose.material.icons.automirrored.filled.QueueMusic
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material.icons.outlined.AddCircleOutline
 import androidx.compose.material3.*
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -286,6 +287,9 @@ fun MusicPlayerApp() {
     LaunchedEffect(recentSongs) { store.saveSongs("recent", recentSongs) }
     LaunchedEffect(playCounts) { store.savePlayCounts(playCounts) }
     LaunchedEffect(playlists) { store.savePlaylists(playlists) }
+    val youtube = rememberYouTubeSync(store, playlists) { fetched ->
+        playlists = applyYouTube(store, playlists, fetched, restoreDeleted = false)
+    }
     LaunchedEffect(recentSearches) { store.saveSearches(recentSearches) }
 
     // Dynamic genre-learning state
@@ -1623,23 +1627,30 @@ fun MusicPlayerApp() {
                                             LibraryFilter.LIKED -> {}
 
                                             LibraryFilter.PLAYLISTS -> {
-                                                LazyColumn(
-                                                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                                                    contentPadding = PaddingValues(bottom = 16.dp + LocalBarHeight.current)
+                                                PullToRefreshBox(
+                                                    isRefreshing = youtube.running,
+                                                    onRefresh = youtube.now,
+                                                    modifier = Modifier.fillMaxSize()
                                                 ) {
-                                                    items(playlists) { playlist ->
-                                                        Row(
-                                                            modifier = Modifier
-                                                                .fillMaxWidth()
-                                                                .clickable { openPlaylistId = playlist.id }
-                                                                .padding(vertical = 4.dp),
-                                                            verticalAlignment = Alignment.CenterVertically
-                                                        ) {
-                                                            PlaylistCover(playlist.songs, 64.dp, playlist.cover)
-                                                            Spacer(modifier = Modifier.width(12.dp))
-                                                            Column {
-                                                                Text(playlist.name, color = Color.White, fontWeight = FontWeight.SemiBold)
-                                                                Text("Playlist • ${playlist.songs.size} songs", color = MutedText, fontSize = 12.sp)
+                                                    LazyColumn(
+                                                        modifier = Modifier.fillMaxSize(),
+                                                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                                                        contentPadding = PaddingValues(bottom = 16.dp + LocalBarHeight.current)
+                                                    ) {
+                                                        items(playlists) { playlist ->
+                                                            Row(
+                                                                modifier = Modifier
+                                                                    .fillMaxWidth()
+                                                                    .clickable { openPlaylistId = playlist.id }
+                                                                    .padding(vertical = 4.dp),
+                                                                verticalAlignment = Alignment.CenterVertically
+                                                            ) {
+                                                                PlaylistCover(playlist.songs, 64.dp, playlist.cover)
+                                                                Spacer(modifier = Modifier.width(12.dp))
+                                                                Column {
+                                                                    Text(playlist.name, color = Color.White, fontWeight = FontWeight.SemiBold)
+                                                                    Text("Playlist • ${playlist.songs.size} songs", color = MutedText, fontSize = 12.sp)
+                                                                }
                                                             }
                                                         }
                                                     }
@@ -2350,7 +2361,7 @@ fun MusicPlayerApp() {
     }
 
     WelcomeScreen(showProfileDialog) { imported ->
-        playlists = playlists.filterNot { it.id.startsWith("yt_") } + imported
+        playlists = applyYouTube(store, playlists, imported, restoreDeleted = true)
     }
 
     if (showProfileDialog) CompositionLocalProvider(LocalSelectionBar provides { SelectedSongsBar(onPage = false) }) {
@@ -2360,8 +2371,7 @@ fun MusicPlayerApp() {
             onClearSearches = { recentSearches = emptyList() },
             onClearRecent = { recentSongs = emptyList() },
             onImport = { imported ->
-                playlists = playlists.filterNot { it.id.startsWith("yt_") } +
-                        imported.map { new -> new.copy(cover = playlists.firstOrNull { it.id == new.id }?.cover) }
+                playlists = applyYouTube(store, playlists, imported, restoreDeleted = true)
             },
             onDismiss = { showProfileDialog = false },
             playlists = playlists,

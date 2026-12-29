@@ -12,8 +12,8 @@ import java.util.concurrent.TimeUnit
 class NewPipeDownloader private constructor(builder: OkHttpClient.Builder) : Downloader() {
 
     private val client: OkHttpClient = builder
-        .readTimeout(30, TimeUnit.SECONDS)
-        .connectTimeout(30, TimeUnit.SECONDS)
+        .readTimeout(10, TimeUnit.SECONDS)
+        .connectTimeout(10, TimeUnit.SECONDS)
         .build()
 
     @Throws(IOException::class, ReCaptchaException::class)

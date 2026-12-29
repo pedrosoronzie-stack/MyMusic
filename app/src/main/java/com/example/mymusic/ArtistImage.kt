@@ -34,6 +34,7 @@ import coil3.compose.AsyncImage
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 private val photos = ConcurrentHashMap<String, String>()
@@ -96,6 +97,42 @@ fun ArtistScreen(
     var showAll by remember(name) { mutableStateOf(false) }
     var attempt by remember(name) { mutableIntStateOf(0) }
     val scroll = rememberLazyListState()
+    val scope = rememberCoroutineScope()
+    var uploads by remember(name) { mutableStateOf(emptyList<SongItem>()) }
+    var channel by remember(name) { mutableStateOf<YouTubeMusicClient.ChannelUploads?>(null) }
+    var loadingMore by remember(name) { mutableStateOf(false) }
+    var canLoadMore by remember(name) { mutableStateOf(false) }
+    fun loadMore() {
+        val source = channel ?: return
+        if (loadingMore) return
+        loadingMore = true
+        scope.launch {
+            try {
+                // Skip over pages with no music, but not forever
+                var found = emptyList<SongItem>()
+                var pages = 0
+                while (found.isEmpty() && !source.finished && pages++ < 3) found = source.more()
+                uploads = (uploads + found).distinctBy { it.url }
+                canLoadMore = !source.finished
+                if (found.isNotEmpty()) error = null
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                canLoadMore = true
+            }
+            loadingMore = false
+        }
+    }
+    LaunchedEffect(profile) {
+        val found = profile ?: return@LaunchedEffect
+        if (found.verified && found.url.isNotEmpty()) {
+            channel = YouTubeMusicClient.ChannelUploads(found)
+            loadMore()
+        }
+    }
+    // The channel's own uploads plus songs found by search
+    val all = (songs + uploads).distinctBy { it.url }
+
     BackHandler(onBack = onBack)
 
     LaunchedEffect(name) {
@@ -111,7 +148,7 @@ fun ArtistScreen(
         loading = true
         error = null
         try {
-            songs = YouTubeMusicClient.artistSongs(name)
+            songs = YouTubeMusicClient.artistSongs(name) { songs = it }
             if (songs.isEmpty()) error = "No songs found"
         } catch (e: CancellationException) {
             throw e
@@ -124,16 +161,16 @@ fun ArtistScreen(
     // Becomes true once the big header has mostly scrolled away
     val collapsed by remember { derivedStateOf { scroll.firstVisibleItemIndex > 0 || scroll.firstVisibleItemScrollOffset > 500 } }
     val barAlpha = androidx.compose.animation.core.animateFloatAsState(if (collapsed) 1f else 0f, label = "bar")
-    fun playAll() { songs.firstOrNull()?.let { onPlay(it, songs) } }
+    fun playAll() { all.firstOrNull()?.let { onPlay(it, all) } }
 
-    SelectableList(songs)
+    SelectableList(all)
     Box(Modifier.fillMaxSize().background(pageColor)) {
         LazyColumn(Modifier.fillMaxSize(), state = scroll, contentPadding = PaddingValues(bottom = 24.dp + LocalBarHeight.current)) {
             item {
                 Box(Modifier.fillMaxWidth().height(320.dp).clipToBounds()) {
                     // The photo drifts at half speed and fades while you scroll
                     AsyncImage(
-                        model = profile?.thumbnailUrl ?: songs.firstOrNull()?.thumbnailUrl,
+                        model = profile?.thumbnailUrl ?: all.firstOrNull()?.thumbnailUrl,
                         contentDescription = name, contentScale = ContentScale.Crop,
                         modifier = Modifier.fillMaxSize().graphicsLayer {
                             if (scroll.firstVisibleItemIndex == 0) {
@@ -165,7 +202,7 @@ fun ArtistScreen(
                             prefs.edit().putBoolean(name, following).apply()
                         }) { Text(if (following) "Following" else "Follow", color = Color.White) }
                         Spacer(Modifier.weight(1f))
-                        IconButton(onClick = { if (songs.isNotEmpty()) onShuffle(songs) }) {
+                        IconButton(onClick = { if (all.isNotEmpty()) onShuffle(all) }) {
                             Icon(Icons.Filled.Shuffle, "Shuffle play", tint = accent)
                         }
                         Spacer(Modifier.width(8.dp))
@@ -178,14 +215,14 @@ fun ArtistScreen(
                 }
             }
             if (loading) item { LinearProgressIndicator(Modifier.fillMaxWidth().padding(16.dp)) }
-            error?.let { message ->
+            error?.takeIf { all.isEmpty() }?.let { message ->
                 item {
                     Text(message, Modifier.fillMaxWidth().clickable { attempt++ }.padding(16.dp), color = Color.Gray)
                 }
             }
-            itemsIndexed(if (showAll) songs else songs.take(5), key = { _, song -> song.url }) { index, song ->
+            itemsIndexed(if (showAll) all else all.take(5), key = { _, song -> song.url }) { index, song ->
                 Row(
-                    Modifier.fillMaxWidth().songClick(song) { onPlay(song, songs) }.padding(start = 16.dp, top = 6.dp, bottom = 6.dp),
+                    Modifier.fillMaxWidth().songClick(song) { onPlay(song, all) }.padding(start = 16.dp, top = 6.dp, bottom = 6.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text("${index + 1}", Modifier.width(32.dp), color = Color.White, fontSize = 13.sp)
@@ -202,10 +239,17 @@ fun ArtistScreen(
                     }
                 }
             }
-            if (songs.size > 5) item {
+            if (all.size > 5) item {
                 Box(Modifier.fillMaxWidth().padding(12.dp), Alignment.Center) {
                     OutlinedButton(onClick = { showAll = !showAll }) {
                         Text(if (showAll) "Show less" else "See more", color = Color.White)
+                    }
+                }
+            }
+            if (canLoadMore || loadingMore) item {
+                Box(Modifier.fillMaxWidth().padding(12.dp), Alignment.Center) {
+                    OutlinedButton(onClick = { showAll = true; loadMore() }, enabled = !loadingMore) {
+                        Text(if (loadingMore) "Loading..." else "Load more", color = Color.White)
                     }
                 }
             }

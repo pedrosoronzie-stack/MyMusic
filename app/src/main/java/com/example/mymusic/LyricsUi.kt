@@ -123,7 +123,7 @@ fun LyricsCard(
         val dim = Color.White.copy(alpha = 0.6f)
         when {
             l == null -> Text("Looking for lyrics...", color = Color.White)
-            l.isEmpty -> Text("No synced lyrics available", color = Color.White)
+            l.isEmpty -> Text("No lyrics found", color = Color.White)
             lines.isEmpty() -> Text(l.plain, color = Color.White, fontSize = 20.sp, lineHeight = 30.sp,
                 fontWeight = FontWeight.Bold, maxLines = 8)
             else -> lines.drop((active - 2).coerceAtLeast(0)).take(6).forEach {
@@ -177,7 +177,7 @@ fun LyricsCard(
                 LazyColumn(Modifier.weight(1f).fillMaxWidth().padding(horizontal = 20.dp), list,
                     contentPadding = PaddingValues(vertical = 24.dp)) {
                     if (l == null || l.isEmpty) item {
-                        Text(if (l == null) "Looking for lyrics..." else "No synced lyrics available",
+                        Text(if (l == null) "Looking for lyrics..." else "No lyrics found",
                             color = Color.White, fontSize = 22.sp, lineHeight = 34.sp, fontWeight = FontWeight.Bold)
                         if (l != null) Tools()
                     } else if (lines.isEmpty()) itemsIndexed(texts) { i, text ->

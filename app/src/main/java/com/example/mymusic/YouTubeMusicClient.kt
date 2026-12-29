@@ -1,6 +1,12 @@
 package com.example.mymusic
 
 import android.util.Log
+import java.util.concurrent.Callable
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import org.schabi.newpipe.extractor.channel.tabs.ChannelTabExtractor
+import org.schabi.newpipe.extractor.channel.tabs.ChannelTabs
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -35,7 +41,8 @@ data class ArtistItem(
     val name: String,
     val thumbnailUrl: String?,
     val subscribers: Long = 0,
-    val verified: Boolean = false
+    val verified: Boolean = false,
+    val url: String = ""
 )
 
 object YouTubeMusicClient {
@@ -71,10 +78,84 @@ object YouTubeMusicClient {
                         emptyList()
                     }
                 }
-            }.awaitAll()
+            }.awaitAll() + listOf(releases(query, words))
         // Take turns, so every kind of version shows near the top
         val longest = lists.maxOfOrNull { it.size } ?: 0
         (0 until longest).flatMap { i -> lists.mapNotNull { it.getOrNull(i) } }.distinctBy { it.url }
+    }
+
+    /** Official uploads that YouTube Music doesn't list as songs, such as label releases. */
+    private suspend fun releases(query: String, words: List<String>): List<SongItem> = withContext(Dispatchers.IO) {
+        try {
+            // Trusted channel names only, so no extra request per video
+            items(query, "videos").filterIsInstance<StreamInfoItem>()
+                .filter {
+                    val uploader = it.uploaderName.orEmpty()
+                    isSong(it) && (musicChannel.containsMatchIn(uploader) || labelChannel.matches(uploader))
+                }
+                .map { it.toSong() }
+                .filter { song -> words.all { "${song.title} ${song.artist}".lowercase().contains(it) } }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    private val labelChannel = Regex(
+        "NoCopyrightSounds|NCS|Trap Nation|Monstercat.*|Proximity|MrSuicideSheep", RegexOption.IGNORE_CASE
+    )
+    private val categories = ConcurrentHashMap<String, Boolean>()
+    private val lookups = Executors.newFixedThreadPool(6)
+
+    /** Keeps only uploads in YouTube's Music category. A failed lookup hides the video. */
+    private fun onlyMusic(songs: List<SongItem>): List<SongItem> {
+        init()
+        val checks = songs.map { song ->
+            Callable {
+                categories[song.url] ?: runCatching {
+                    val video = ServiceList.YouTube.getStreamExtractor(song.url)
+                    video.fetchPage()
+                    (video.category == "Music").also { categories[song.url] = it }
+                }.getOrDefault(false)
+            }
+        }
+        val done = lookups.invokeAll(checks, 10, TimeUnit.SECONDS)
+        return songs.filterIndexed { i, _ -> !done[i].isCancelled && done[i].get() }
+    }
+
+    /** A channel's own uploads (its Videos tab, so no Shorts), page by page. */
+    class ChannelUploads(private val channel: ArtistItem) {
+        private var tab: ChannelTabExtractor? = null
+        private var nextPage: Page? = null
+        var finished = false
+            private set
+
+        suspend fun more(): List<SongItem> = withContext(Dispatchers.IO) {
+            YouTubeMusicClient.init()
+            val current = tab
+            val page = if (current == null) {
+                val extractor = ServiceList.YouTube.getChannelExtractor(channel.url)
+                extractor.fetchPage()
+                val videos = extractor.tabs.firstOrNull { ChannelTabs.VIDEOS in it.contentFilters }
+                if (videos == null) {
+                    finished = true
+                    return@withContext emptyList()
+                }
+                val opened = ServiceList.YouTube.getChannelTabExtractor(videos)
+                opened.fetchPage()
+                tab = opened
+                opened.initialPage
+            } else current.getPage(nextPage!!)
+            nextPage = page.nextPage
+            finished = !page.hasNextPage()
+            with(YouTubeMusicClient) {
+                val songs = page.items.filterIsInstance<StreamInfoItem>()
+                    .filter { it.duration in 60L..720L && !otherWords.containsMatchIn(it.name) && !listWords.containsMatchIn(it.name) }
+                    .map { it.toSong().copy(artist = channel.name) }
+                if (labelChannel.matches(channel.name)) songs else onlyMusic(songs)
+            }
+        }
     }
 
     /** Albums. The url is a playlist: open it with [albumTracks]. */
@@ -87,7 +168,7 @@ object YouTubeMusicClient {
             request = { items(query, MUSIC_ARTISTS).filterIsInstance<ChannelInfoItem>().map { it.toArtist() } },
             backup = {
                 items(query, "channels").filterIsInstance<ChannelInfoItem>()
-                    .filter { musicChannel.containsMatchIn(it.name) }
+                    .filter { musicChannel.containsMatchIn(it.name) || labelChannel.matches(it.name) }
                     .map { it.toArtist() }
             }
         )
@@ -98,15 +179,38 @@ object YouTubeMusicClient {
     }
 
     private fun ChannelInfoItem.toArtist() =
-        ArtistItem(name.removeSuffix(" - Topic"), art(thumbnails.lastOrNull()?.url), subscriberCount, isVerified)
+        ArtistItem(name.removeSuffix(" - Topic"), art(thumbnails.lastOrNull()?.url), subscriberCount, isVerified,
+            url.replace("music.youtube.com", "www.youtube.com"))
 
     /** An artist's songs, using the same music-only search as everything else. */
-    suspend fun artistSongs(name: String): List<SongItem> {
+    private val artistCache = ConcurrentHashMap<String, List<SongItem>>()
+
+    suspend fun artistSongs(name: String, onPartial: (List<SongItem>) -> Unit = {}): List<SongItem> {
+        artistCache[name]?.let { return it }
+        fun plain(text: String) = text.lowercase().replace(Regex("[^\\p{L}\\p{N}]"), "")
+        val wanted = plain(name)
+        fun pick(found: List<SongItem>) = found
+            .filter {
+                it.durationSeconds in 60L..600L && !otherWords.containsMatchIn(it.title) && !listWords.containsMatchIn(it.title) &&
+                        (plain(it.artist).contains(wanted) || plain(it.title).contains(wanted))
+            }
+            .sortedByDescending { it.views }
+            // The same song is uploaded many times: keep the most viewed copy
+            .distinctBy { song ->
+                plain(song.title.replace(Regex("\\(.*?\\)|\\[.*?\\]"), "")).replace(wanted, "").ifEmpty { song.url }
+            }
+        val soFar = mutableListOf<SongItem>()
         val results = coroutineScope {
             listOf(name, "$name songs", "$name official").map { query ->
                 async {
                     try {
-                        Result.success(search(query))
+                        val found = search(query)
+                        // Show each search's songs as soon as it finishes
+                        withContext(Dispatchers.Main) {
+                            soFar += found
+                            onPartial(pick(soFar))
+                        }
+                        Result.success(found)
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {
@@ -117,18 +221,8 @@ object YouTubeMusicClient {
         }
         // Only report an error if every search failed
         if (results.all { it.isFailure }) throw results.first().exceptionOrNull()!!
-        fun plain(text: String) = text.lowercase().replace(Regex("[^\\p{L}\\p{N}]"), "")
-        val wanted = plain(name)
-        return results.flatMap { it.getOrDefault(emptyList()) }
-            .filter {
-                it.durationSeconds in 60L..600L && !otherWords.containsMatchIn(it.title) && !listWords.containsMatchIn(it.title) &&
-                        (plain(it.artist).contains(wanted) || plain(it.title).contains(wanted))
-            }
-            .sortedByDescending { it.views }
-            // The same song is uploaded many times: keep the most viewed copy
-            .distinctBy { song ->
-                plain(song.title.replace(Regex("\\(.*?\\)|\\[.*?\\]"), "")).replace(wanted, "").ifEmpty { song.url }
-            }
+        return pick(results.flatMap { it.getOrDefault(emptyList()) })
+            .also { if (it.isNotEmpty() && results.all { r -> r.isSuccess }) artistCache[name] = it }
     }
 
     suspend fun albumTracks(album: SongItem): List<SongItem> = withContext(Dispatchers.IO) {
@@ -196,7 +290,7 @@ object YouTubeMusicClient {
 
     private fun isSong(item: StreamInfoItem) =
         item.duration in 60L..720L && !otherWords.containsMatchIn(item.name) && !listWords.containsMatchIn(item.name) &&
-                (musicChannel.containsMatchIn(item.uploaderName.orEmpty()) || songTitle.containsMatchIn(item.name) ||
+                (musicChannel.containsMatchIn(item.uploaderName.orEmpty()) || labelChannel.matches(item.uploaderName.orEmpty()) || songTitle.containsMatchIn(item.name) ||
                         // Record labels' automatic uploads say this in their description
                         item.shortDescription.orEmpty().startsWith("Provided to YouTube by"))
 
@@ -240,7 +334,7 @@ object YouTubeMusicClient {
     }
 
     private val otherWords = Regex(
-        "vlog|tutorial|podcast|gameplay|reaction|review|recipe|how to|episode|interview|trailer",
+        "vlog|#shorts|unboxing|let'?s play|tutorial|podcast|gameplay|reaction|review|recipe|how to|episode|interview|trailer",
         RegexOption.IGNORE_CASE
     )
     private fun items(query: String, filter: String): List<InfoItem> {

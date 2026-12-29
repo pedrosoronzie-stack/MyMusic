@@ -103,7 +103,10 @@ private class DiskStore(context: Context) : LyricsStore {
     override suspend fun read(videoId: String): List<Lyrics>? = runCatching {
         val o = JSONObject(file(videoId).readText())
         val a = o.optJSONArray("tracks") ?: return@runCatching listOf(o.toTrack()) // older app versions
-        List(a.length()) { a.getJSONObject(it).toTrack() }
+        List(a.length()) { a.getJSONObject(it).toTrack() }.filter {
+            // Old automatic LRCLIB results may belong to another artist
+            o.optInt("match") >= 2 || !it.source.startsWith("LRCLIB") || it.offsetMs != 0L
+        }.ifEmpty { null }
     }.getOrNull()
 
     /** False for old plain-only results, which the new search may improve. */
@@ -118,7 +121,7 @@ private class DiskStore(context: Context) : LyricsStore {
             a.put(JSONObject().put("synced", it.synced).put("plain", it.plain).put("source", it.source)
                 .put("offset", it.offsetMs).put("label", it.label))
         }
-        file(videoId).writeText(JSONObject().put("tracks", a).toString())
+        file(videoId).writeText(JSONObject().put("tracks", a).put("match", 2).toString())
     }
 }
 
@@ -151,25 +154,23 @@ object LyricsRepo {
     /** Manual search box. */
     suspend fun search(q: String): List<JSONObject> = withContext(Dispatchers.IO) { results(q) }
 
-    private fun plainName(text: String) = text.lowercase().replace(Regex("""[^\p{L}\p{N}]"""), "")
-
-    // Stops a search from returning a different song
-    private fun sameSong(found: JSONObject, title: String): Boolean {
-        val a = plainName(cleanTitle(found.text("trackName")))
-        val b = plainName(title)
-        return a.isNotEmpty() && b.isNotEmpty() && (a == b || (minOf(a.length, b.length) >= 4 && (a in b || b in a)))
+    // Title AND artist must both match
+    private fun sameSong(found: JSONObject, names: Names, channel: String): Boolean {
+        val title = cleanTitle(found.text("trackName"))
+        val artist = found.text("artistName")
+        return LyricsMatch.matches(names.title, names.artist, title, artist) ||
+                LyricsMatch.matches(names.title, channel, title, artist)
     }
 
-    private fun exact(names: Names, seconds: Long): Lyrics? = runCatching {
+    private fun exact(names: Names, channel: String, seconds: Long): Lyrics? = runCatching {
         get("get", "track_name" to names.title, "artist_name" to names.artist, "duration" to "$seconds")
-            ?.let { toLyrics(JSONObject(it)) }
+            ?.let { JSONObject(it) }?.takeIf { sameSong(it, names, channel) }?.let(::toLyrics)
     }.getOrNull()
 
-    private fun matches(names: Names): List<JSONObject> {
-        fun find(q: String) = results(q).filter { sameSong(it, names.title) }
-        val withArtist = find("${names.title} ${names.artist}")
-        // A title alone is riskier, so it's only used when the artist gives nothing
-        return withArtist.ifEmpty { find(names.title) }
+    private fun matches(names: Names, channel: String): List<JSONObject> {
+        fun find(q: String) = results(q).filter { sameSong(it, names, channel) }
+        // The second search is wider, but its results must still match the artist
+        return find("${names.title} ${names.artist}").ifEmpty { find(names.title) }
     }
 
     /** Synced lyrics for one song, or null. Only slowed and sped-up edits have their times stretched. */
@@ -233,12 +234,13 @@ object LyricsRepo {
 
     private fun single(song: SongItem, seconds: Long): Lyrics? {
         val names = names(song)
+        val channel = song.artist
         val edit = slowedMark.containsMatchIn(song.title) || fastMark.containsMatchIn(song.title)
         // 1. Exact match
-        val exactMatch = if (edit) null else exact(names, seconds)
+        val exactMatch = if (edit) null else exact(names, channel, seconds)
         if (exactMatch != null && exactMatch.synced.isNotBlank()) return exactMatch
         // 2 and 3. Cleaned-title search, stretched for speed edits
-        val found = matches(names)
+        val found = matches(names, channel)
         synced(found, song.title, seconds)?.let { return it }
         // 4. Last resorts
         captions(song)?.let { return it }
@@ -252,7 +254,13 @@ object LyricsRepo {
         val own = captions(song)?.copy(label = "Mashup")
         // Each song's timestamps don't fit a mashup, so these are plain text
         val songs = parts.mapNotNull { part ->
-            val found = results(part).firstOrNull { it.text("plainLyrics").isNotBlank() } ?: return@mapNotNull null
+            fun key(text: String) = text.lowercase().filter { it.isLetterOrDigit() }
+            val video = key(song.title + song.artist)
+            val found = results(part).firstOrNull {
+                val artist = key(it.text("artistName"))
+                it.text("plainLyrics").isNotBlank() && key(cleanTitle(it.text("trackName"))) == key(part) &&
+                        artist.isNotEmpty() && artist in video
+            } ?: return@mapNotNull null
             Lyrics(plain = found.text("plainLyrics"), source = "LRCLIB (original song)",
                 label = found.text("trackName").ifBlank { part })
         }

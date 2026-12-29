@@ -100,6 +100,7 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         YouTubeMusicClient.restore(this)
         ChartSettings.restore(this)
+        resetDownloadSyncOnNewInstall(this)
         setContent {
             MyMusicTheme {
                 Surface(
@@ -599,6 +600,99 @@ fun MusicPlayerApp() {
         Toast.makeText(context, "Added to Queue: ${song.title}", Toast.LENGTH_SHORT).show()
     }
 
+    fun queueAll(songs: List<SongItem>) {
+        val controller = mediaController ?: return
+        val index = (controller.currentMediaItemIndex + 1).coerceAtMost(controller.mediaItemCount)
+        controller.addMediaItems(index, songs.map { it.toMediaItem() })
+        currentQueue = currentQueue.toMutableList().apply { addAll(index.coerceAtMost(size), songs) }
+        Toast.makeText(context, "Added ${songs.size} to Queue", Toast.LENGTH_SHORT).show()
+    }
+
+    fun likeAll(songs: List<SongItem>) {
+        val have = likedSongs.mapTo(HashSet()) { it.url }
+        val new = songs.filter { it.url !in have }
+        likedSongs = new + likedSongs
+        val skipped = songs.size - new.size
+        Toast.makeText(context, "Added ${new.size} to Liked Songs" +
+                if (skipped > 0) " • $skipped already there" else "", Toast.LENGTH_SHORT).show()
+    }
+
+    fun downloadAll(songs: List<SongItem>) {
+        val new = songs.filterNot { Downloads.file(context, it.url).exists() }
+        downloadedSongs = (downloadedSongs + songs).distinctBy { it.url }
+        new.forEach { Downloads.start(context, it) }
+        val skipped = songs.size - new.size
+        Toast.makeText(context, "Downloading ${new.size}" +
+                if (skipped > 0) " • $skipped already downloaded" else "", Toast.LENGTH_SHORT).show()
+    }
+
+    fun removeFrom(source: String, songs: List<SongItem>) {
+        val urls = songs.mapTo(HashSet()) { it.url }
+        when (source) {
+            "_liked" -> likedSongs = likedSongs.filterNot { it.url in urls }
+            "_downloads" -> {
+                downloadedSongs.filter { it.url in urls }.forEach {
+                    Downloads.file(context, it.url).delete()
+                    Downloads.progress.remove(it.url)
+                    forgetDownload(context, it)
+                }
+                downloadedSongs = downloadedSongs.filterNot { it.url in urls }
+            }
+            else -> playlists = playlists.map { p ->
+                if (p.id == source) p.copy(songs = p.songs.filterNot { it.url in urls }) else p
+            }
+        }
+    }
+
+    fun addAllTo(target: UserPlaylist, songs: List<SongItem>, moveFrom: String?) {
+        if (playlists.none { it.id == target.id }) playlists = playlists + target
+        var added = 0
+        playlists = playlists.map { p ->
+            if (p.id != target.id) p else {
+                val have = p.songs.mapTo(HashSet()) { it.url }
+                val new = songs.filter { it.url !in have }
+                added = new.size
+                p.copy(songs = p.songs + new)
+            }
+        }
+        if (moveFrom != null) removeFrom(moveFrom, songs)
+        val skipped = songs.size - added
+        val done = if (moveFrom != null) "Moved ${songs.size}" else "Copied $added"
+        Toast.makeText(context, "$done to ${target.name}" +
+                if (skipped > 0) " • $skipped already there" else "", Toast.LENGTH_SHORT).show()
+    }
+
+    // [onPage] is false for the queue and Recents, which have nothing to remove from
+    @Composable
+    fun SelectedSongsBar(onPage: Boolean) {
+        val source = openPlaylistId?.takeIf {
+            onPage && currentTab == AppTab.LIBRARY && openArtist == null && it != "_top"
+        }
+        val sourceName = when (source) {
+            null -> null
+            "_liked" -> "Liked Songs"
+            "_downloads" -> "Downloads"
+            else -> playlists.firstOrNull { it.id == source }?.name
+        }
+        SelectionBar(
+            playlists = playlists,
+            source = source,
+            sourceName = sourceName,
+            canMove = sourceName != null && source != "_downloads",
+            onQueue = { queueAll(it) },
+            onLike = { likeAll(it) },
+            onDownload = { downloadAll(it) },
+            onAddTo = { target, songs, move -> addAllTo(target, songs, if (move) source else null) },
+            onRemove = { songs -> source?.let { removeFrom(it, songs) } }
+        )
+    }
+
+    // Leaving a page ends the selection
+    LaunchedEffect(currentTab, openPlaylistId, openArtist, showTopSongs, searchQuery, searchFilter,
+        libraryFilter, showQueueSheet, homeRefresh, homeGenre) {
+        Selection.clear()
+    }
+
     fun shareSong(song: SongItem) {
         val sendIntent = Intent(Intent.ACTION_SEND).apply {
             putExtra(Intent.EXTRA_TEXT, "Listen to ${song.title} by ${song.artist}: ${song.url}")
@@ -795,7 +889,10 @@ fun MusicPlayerApp() {
                                         playSong(list.random(), list)
                                     },
                                     onOptions = { optionsSheetSong = it },
-                                    onDelete = { song -> downloadedSongs = downloadedSongs.filterNot { it.url == song.url } },
+                                    onDelete = { song ->
+                                        if (special == "_downloads") forgetDownload(context, song)
+                                        downloadedSongs = downloadedSongs.filterNot { it.url == song.url }
+                                    },
                                     onAdd = if (special == "_top") null else ({ currentTab = AppTab.SEARCH }),
                                     onReorder = when (special) {
                                         "_liked" -> ({ new: List<SongItem> -> likedSongs = new })
@@ -809,7 +906,10 @@ fun MusicPlayerApp() {
                                         downloadedSongs = (downloadedSongs + list).distinctBy { it.url }
                                         list.forEach { Downloads.start(context, it) }
                                     },
-                                    onQueue = { addToQueue(it) }
+                                    onRestore = { missing ->
+                                        downloadedSongs = (downloadedSongs + missing).distinctBy { it.url }
+                                        missing.forEach { Downloads.start(context, it) }
+                                    }
                                 )
                             } else if (openPlaylist != null && shownTab == AppTab.LIBRARY) PlaylistDetail(
                                 playlist = openPlaylist,
@@ -1035,6 +1135,7 @@ fun MusicPlayerApp() {
                                                         items(homeAlbums) { album ->
                                                             SquareSongCard(
                                                                 song = album,
+                                                                selectable = false,
                                                                 onClick = { playAlbum(album) }
                                                             )
                                                         }
@@ -1268,6 +1369,7 @@ fun MusicPlayerApp() {
                                             )
                                         }
 
+                                        SelectableList(searchResults)
                                         LazyColumn(
                                             modifier = Modifier
                                                 .weight(1f)
@@ -1559,6 +1661,7 @@ fun MusicPlayerApp() {
                 .background(Brush.verticalGradient(
                     listOf(Color.Transparent, Color(0xCC121212), Color(0xF2121212))))
         ) {
+            SelectedSongsBar(onPage = true)
             currentSong?.let { song ->
                 Column(
                     modifier = Modifier
@@ -2218,6 +2321,8 @@ fun MusicPlayerApp() {
                             )
                         }
                     }
+                    SelectableList(currentQueue)
+                    SelectedSongsBar(onPage = false)
                 }
             }
         }
@@ -2227,7 +2332,7 @@ fun MusicPlayerApp() {
         playlists = playlists.filterNot { it.id.startsWith("yt_") } + imported
     }
 
-    if (showProfileDialog) {
+    if (showProfileDialog) CompositionLocalProvider(LocalSelectionBar provides { SelectedSongsBar(onPage = false) }) {
         ProfileMenu(
             plays = playCounts,
             likedCount = likedSongs.size,
@@ -2450,22 +2555,27 @@ private fun EmptyStateText(message: String) {
 @Composable
 private fun SquareSongCard(
     song: SongItem,
+    selectable: Boolean = true,
     onClick: () -> Unit
 ) {
     Column(
         modifier = Modifier
             .width(180.dp)
-            .clickable { onClick() }
+            .then(if (selectable) Modifier.songClick(song, onClick) else Modifier.clickable { onClick() })
     ) {
-        AsyncImage(
-            model = song.thumbnailUrl,
-            contentDescription = song.title,
-            contentScale = ContentScale.Crop,
-            modifier = Modifier
-                .size(180.dp)
-                .clip(RoundedCornerShape(8.dp))
-                .background(CardDark)
-        )
+        Box {
+            AsyncImage(
+                model = song.thumbnailUrl,
+                contentDescription = song.title,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier
+                    .size(180.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(CardDark)
+            )
+            if (selectable && Selection.active) SelectionMark(
+                song, Modifier.align(Alignment.TopEnd).background(Color(0x99000000), CircleShape))
+        }
         Spacer(modifier = Modifier.height(6.dp))
         Text(
             text = song.title,
@@ -2499,7 +2609,7 @@ private fun SpotifySongRow(
             .fillMaxWidth()
             .clip(RoundedCornerShape(6.dp))
             .background(if (isCurrent) CardDark else Color.Transparent)
-            .clickable { onClick() }
+            .songClick(song, onClick)
             .padding(vertical = 6.dp, horizontal = 4.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
@@ -2535,22 +2645,24 @@ private fun SpotifySongRow(
             )
         }
 
-        IconButton(onClick = onToggleLike) {
-            Icon(
-                imageVector = if (isLiked) Icons.Filled.CheckCircle else Icons.Outlined.AddCircleOutline,
-                contentDescription = if (isLiked) "Saved to Liked" else "Add to Liked",
-                tint = if (isLiked) SpotifyGreen else MutedText,
-                modifier = Modifier.size(22.dp)
-            )
-        }
+        if (Selection.active) SelectionMark(song) else {
+            IconButton(onClick = onToggleLike) {
+                Icon(
+                    imageVector = if (isLiked) Icons.Filled.CheckCircle else Icons.Outlined.AddCircleOutline,
+                    contentDescription = if (isLiked) "Saved to Liked" else "Add to Liked",
+                    tint = if (isLiked) SpotifyGreen else MutedText,
+                    modifier = Modifier.size(22.dp)
+                )
+            }
 
-        IconButton(onClick = onOpenOptions) {
-            Icon(
-                imageVector = Icons.Filled.MoreVert,
-                contentDescription = "More options",
-                tint = MutedText,
-                modifier = Modifier.size(20.dp)
-            )
+            IconButton(onClick = onOpenOptions) {
+                Icon(
+                    imageVector = Icons.Filled.MoreVert,
+                    contentDescription = "More options",
+                    tint = MutedText,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
         }
     }
 }

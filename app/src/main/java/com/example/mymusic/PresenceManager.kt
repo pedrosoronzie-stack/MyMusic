@@ -33,7 +33,7 @@ object PresenceManager {
         runCatching {
             val account = context.getSharedPreferences("account", 0)
             // The database rules only let a signed-in user write under their own uid
-            val signedIn = FirebaseAuth.getInstance().currentUser
+            val signedIn = FirebaseAuth.getInstance().currentUser?.takeIf { account.contains("name") }
             val id = signedIn?.uid.orEmpty()
             if (id != userId) stop()
             if (id.isEmpty()) return

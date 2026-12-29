@@ -126,6 +126,7 @@ fun ArtistScreen(
     val barAlpha = androidx.compose.animation.core.animateFloatAsState(if (collapsed) 1f else 0f, label = "bar")
     fun playAll() { songs.firstOrNull()?.let { onPlay(it, songs) } }
 
+    SelectableList(songs)
     Box(Modifier.fillMaxSize().background(pageColor)) {
         LazyColumn(Modifier.fillMaxSize(), state = scroll, contentPadding = PaddingValues(bottom = 24.dp + LocalBarHeight.current)) {
             item {
@@ -184,7 +185,7 @@ fun ArtistScreen(
             }
             itemsIndexed(if (showAll) songs else songs.take(5), key = { _, song -> song.url }) { index, song ->
                 Row(
-                    Modifier.fillMaxWidth().clickable { onPlay(song, songs) }.padding(start = 16.dp, top = 6.dp, bottom = 6.dp),
+                    Modifier.fillMaxWidth().songClick(song) { onPlay(song, songs) }.padding(start = 16.dp, top = 6.dp, bottom = 6.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text("${index + 1}", Modifier.width(32.dp), color = Color.White, fontSize = 13.sp)
@@ -195,7 +196,8 @@ fun ArtistScreen(
                             fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         if (song.views > 0) Text("${short(song.views)} views", color = Color.Gray, fontSize = 12.sp)
                     }
-                    IconButton(onClick = { onOptions(song) }) {
+                    if (Selection.active) SelectionMark(song)
+                    else IconButton(onClick = { onOptions(song) }) {
                         Icon(Icons.Filled.MoreVert, "More options", tint = Color.Gray)
                     }
                 }

@@ -58,7 +58,7 @@ private fun Art(url: String?, modifier: Modifier) =
 
 @Composable
 fun TrackRow(song: SongItem, icon: @Composable () -> Unit, onClick: () -> Unit) {
-    Row(Modifier.fillMaxWidth().clickable(onClick = onClick).padding(horizontal = 16.dp, vertical = 8.dp),
+    Row(Modifier.fillMaxWidth().songClick(song, onClick).padding(horizontal = 16.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically) {
         Art(song.thumbnailUrl, Modifier.size(48.dp).clip(RoundedCornerShape(4.dp)))
         Column(Modifier.weight(1f).padding(horizontal = 12.dp)) {
@@ -70,7 +70,7 @@ fun TrackRow(song: SongItem, icon: @Composable () -> Unit, onClick: () -> Unit) 
             }
             Text(song.artist, color = Color.Gray, fontSize = 12.sp, maxLines = 1)
         }
-        icon()
+        if (Selection.active) SelectionMark(song) else icon()
     }
 }
 
@@ -127,6 +127,7 @@ fun PlaylistDetail(
         }
     }
 
+    SelectableList(playlist.songs)
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 16.dp + LocalBarHeight.current)) {
         item {
             Column(Modifier.background(Brush.verticalGradient(listOf(rememberCoverColor(playlist.cover ?: playlist.songs.firstOrNull()?.thumbnailUrl), Color(0xFF121212))))

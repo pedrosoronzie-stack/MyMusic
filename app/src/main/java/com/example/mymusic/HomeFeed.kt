@@ -349,6 +349,7 @@ fun TopSongsScreen(
         }
     }
 
+    SelectableList(list.songs)
     Column(Modifier.fillMaxSize().padding(horizontal = 12.dp)) {
         Row(Modifier.fillMaxWidth().padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
             IconButton(onClick = onBack) {

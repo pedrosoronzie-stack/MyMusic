@@ -1,5 +1,6 @@
 package com.example.mymusic
 
+import android.app.Activity
 import com.google.firebase.auth.FirebaseAuth
 import kotlin.math.roundToInt
 import androidx.activity.compose.BackHandler
@@ -62,7 +63,7 @@ private fun Heading(text: String) = Text(text, Modifier.padding(top = 16.dp, bot
 
 @Composable
 private fun SongLine(song: SongItem, detail: String, onClick: () -> Unit) {
-    Row(Modifier.fillMaxWidth().clickable(onClick = onClick).padding(vertical = 8.dp),
+    Row(Modifier.fillMaxWidth().songClick(song, onClick).padding(vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically) {
         AsyncImage(model = song.thumbnailUrl, contentDescription = null, contentScale = ContentScale.Crop,
             modifier = Modifier.size(58.dp).clip(RoundedCornerShape(4.dp)))
@@ -70,7 +71,7 @@ private fun SongLine(song: SongItem, detail: String, onClick: () -> Unit) {
             Text(song.title, color = Color.White, maxLines = 1)
             Text(detail, color = Color.Gray, fontSize = 13.sp, maxLines = 1)
         }
-        Icon(Icons.Filled.PlayCircle, "Play", tint = Color.Gray)
+        if (Selection.active) SelectionMark(song) else Icon(Icons.Filled.PlayCircle, "Play", tint = Color.Gray)
     }
 }
 
@@ -79,9 +80,11 @@ fun RecentsPage(onBack: () -> Unit, onPlay: (SongItem) -> Unit) {
     val context = LocalContext.current
     val history = remember { LibraryStore(context).history().asReversed() }
     val today = dayOf(System.currentTimeMillis())
+    SelectableList(remember(history) { history.map { it.first }.distinctBy { it.url } })
+    DisposableEffect(Unit) { onDispose { Selection.clear() } }
     Page("Recents", onBack) {
         if (history.isEmpty()) Text("Songs you play will show up here.", Modifier.padding(16.dp), color = Color.Gray)
-        LazyColumn(contentPadding = PaddingValues(16.dp)) {
+        LazyColumn(Modifier.weight(1f), contentPadding = PaddingValues(16.dp)) {
             history.groupBy { dayOf(it.second) }.forEach { (day, plays) ->
                 item {
                     Heading(when (day) {
@@ -98,6 +101,7 @@ fun RecentsPage(onBack: () -> Unit, onPlay: (SongItem) -> Unit) {
                 }
             }
         }
+        Box(Modifier.navigationBarsPadding()) { Column { LocalSelectionBar.current() } }
     }
 }
 
@@ -314,6 +318,9 @@ fun SettingsPage(
             onClick = { onClearSearches(); note = "Search history cleared" })
         row("Privacy", "History", "Clear recently played", "Also clears Recents and weekly top songs",
             onClick = { onClearRecent(); LibraryStore(context).clearHistory(); note = "Recently played cleared" })
+        row("Privacy", "Downloads", "Sync downloaded songs to database",
+            if (signedIn) "Saves title, artist and time to your account. Audio stays on this phone"
+            else "Log in to use this", SYNC_DOWNLOADS, false, signedIn)
         row("About", "App", "Version", "FreeFy $version")
         row("About", "App", "Check for updates", "From GitHub", onClick = { onOpen("update") })
         row("About", "App", "Check for updates on launch", "Tell me when there's a new version", "autoUpdate")
@@ -408,7 +415,8 @@ fun WelcomeScreen(recheck: Boolean, onImport: (List<UserPlaylist>) -> Unit) {
         prefs.edit().putBoolean("welcomed", true).apply()
         show = false
     }
-    Dialog(onDismissRequest = ::done, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+    // Back leaves the app instead of slipping past this screen
+    Dialog(onDismissRequest = { (context as? Activity)?.moveTaskToBack(true) }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         Column(
             Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(Color(0xFF1F4D36), bg, bg))).padding(28.dp),
             Arrangement.Bottom, Alignment.CenterHorizontally

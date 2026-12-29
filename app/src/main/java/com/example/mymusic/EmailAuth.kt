@@ -1,7 +1,17 @@
 package com.example.mymusic
 
 import android.content.Context
+import android.content.Intent
 import android.util.Patterns
+import androidx.compose.material.icons.filled.MarkEmailUnread
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.text.style.TextAlign
+import com.google.android.gms.tasks.Task
+import com.google.firebase.auth.AuthResult
+import kotlin.coroutines.resume
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -50,6 +60,9 @@ fun authError(e: Exception?): String = when (e) {
 fun signOut(context: Context) {
     PresenceManager.stop()
     runCatching { FirebaseAuth.getInstance().signOut() }
+    // Show the login screen again, and turn download syncing back off
+    settingsPrefs(context).edit().putBoolean("welcomed", false).remove(SYNC_DOWNLOADS).apply()
+    // Clearing this makes PerAccount rebuild the whole app, so no old screen is left behind
     context.getSharedPreferences("account", 0).edit().clear().apply()
 }
 
@@ -93,6 +106,9 @@ private fun EmailAuthScreen(
     var password by remember { mutableStateOf("") }
     var message by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
+    var isNotice by remember { mutableStateOf(false) } // true: good news, not an error
+    var pending by remember { mutableStateOf<AuthResult?>(null) } // waiting for the email link
+    val focus = LocalFocusManager.current
     val green = Color(0xFF1DB954)
     val address = email.trim()
 
@@ -108,6 +124,8 @@ private fun EmailAuthScreen(
         problem(true)?.let { message = it; return }
         busy = true
         message = ""
+        isNotice = false
+        focus.clearFocus()
         val auth = FirebaseAuth.getInstance()
         val task = if (signUp) auth.createUserWithEmailAndPassword(address, password)
         else auth.signInWithEmailAndPassword(address, password)
@@ -121,13 +139,15 @@ private fun EmailAuthScreen(
                 createUserProfile(result)
                 saveAccount(context, user, null)
             } else {
-                // Not verified: don't let them in, or Google sign-in would later delete the password
+                // Not verified yet: stay on this screen until the email link is tapped.
+                // The app only counts you as logged in once saveAccount runs.
                 fun send() = user.sendEmailVerification().addOnCompleteListener {
-                    auth.signOut()
                     busy = false
-                    message = if (it.isSuccessful)
-                        "We emailed you a link (check spam). Tap it, then log in here."
-                    else authError(it.exception)
+                    if (it.isSuccessful) pending = result
+                    else {
+                        auth.signOut()
+                        message = authError(it.exception)
+                    }
                 }
                 if (signUp) user.updateProfile(
                     UserProfileChangeRequest.Builder().setDisplayName(name.trim()).build()
@@ -142,9 +162,25 @@ private fun EmailAuthScreen(
         busy = true
         FirebaseAuth.getInstance().sendPasswordResetEmail(address).addOnCompleteListener {
             busy = false
+            isNotice = it.isSuccessful
             message = if (it.isSuccessful) "If that email has an account, a reset link is on its way."
             else authError(it.exception)
         }
+    }
+
+    pending?.let { result ->
+        VerifyEmailDialog(
+            result,
+            onVerified = { user ->
+                pending = null
+                createUserProfile(result, user.displayName?.takeIf { it.isNotBlank() } ?: name.trim().ifEmpty { null })
+                saveAccount(context, user, name.trim().takeIf { signUp })
+            },
+            onCancel = {
+                pending = null
+                FirebaseAuth.getInstance().signOut()
+            }
+        )
     }
 
     Dialog(onDismissRequest = onBack, properties = DialogProperties(usePlatformDefaultWidth = false)) {
@@ -177,7 +213,7 @@ private fun EmailAuthScreen(
             if (!signUp) TextButton(onClick = ::reset, Modifier.align(Alignment.End), enabled = !busy) {
                 Text("Forgot password?", color = Color.LightGray)
             }
-            if (message.isNotEmpty()) Text(message, Modifier.padding(top = 8.dp), color = Color(0xFFFFB4AB))
+            if (message.isNotEmpty()) Text(message, Modifier.padding(top = 8.dp), color = if (isNotice) Color.LightGray else Color(0xFFFFB4AB))
 
             Button(
                 onClick = ::submit, enabled = !busy,
@@ -195,4 +231,79 @@ private fun EmailAuthScreen(
             }
         }
     }
+}
+
+/** "Check your email" box. It notices by itself when the link has been tapped. */
+@Composable
+private fun VerifyEmailDialog(result: AuthResult, onVerified: (FirebaseUser) -> Unit, onCancel: () -> Unit) {
+    val context = LocalContext.current.applicationContext
+    val user = result.user ?: return
+    var note by remember { mutableStateOf("") }
+    var done by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
+    val green = Color(0xFF1DB954)
+
+    suspend fun check(): Boolean {
+        if (done || !succeeded(user.reload())) return false
+        val fresh = FirebaseAuth.getInstance().currentUser ?: return false
+        if (!fresh.isEmailVerified || done) return false
+        done = true
+        // A new token, so the database also sees the email as verified
+        succeeded(fresh.getIdToken(true))
+        onVerified(fresh)
+        return true
+    }
+    LaunchedEffect(Unit) {
+        while (!check()) delay(3000)
+    }
+
+    AlertDialog(
+        onDismissRequest = {}, // only the Cancel button closes it, so a stray tap can't
+        containerColor = Color(0xFF242424),
+        titleContentColor = Color.White,
+        textContentColor = Color(0xFFD0D0D0),
+        icon = { Icon(Icons.Filled.MarkEmailUnread, null, Modifier.size(40.dp), tint = green) },
+        title = { Text("Check your email") },
+        text = {
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Text("We sent a verification link to", textAlign = TextAlign.Center)
+                Text(user.email.orEmpty(), color = Color.White, fontWeight = FontWeight.Bold,
+                    textAlign = TextAlign.Center)
+                Text("Tap the link, then come back here. You'll be signed in automatically. " +
+                        "If you don't see it, check your spam folder.",
+                    Modifier.padding(top = 12.dp), textAlign = TextAlign.Center)
+                if (note.isNotEmpty()) Text(note, Modifier.padding(top = 12.dp), color = Color.White,
+                    textAlign = TextAlign.Center)
+            }
+        },
+        confirmButton = {
+            Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
+                Button(
+                    onClick = {
+                        runCatching {
+                            context.startActivity(
+                                Intent.makeMainSelectorActivity(Intent.ACTION_MAIN, Intent.CATEGORY_APP_EMAIL)
+                                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            )
+                        }.onFailure { note = "Open your email app to find the link." }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = ButtonDefaults.buttonColors(green, Color.Black)
+                ) { Text("Open email app", fontWeight = FontWeight.Bold) }
+                TextButton(onClick = {
+                    scope.launch { if (!check()) note = "Not verified yet. Tap the link in the email first." }
+                }) { Text("I've verified", color = green) }
+                TextButton(onClick = {
+                    user.sendEmailVerification().addOnCompleteListener {
+                        note = if (it.isSuccessful) "Email sent again." else authError(it.exception)
+                    }
+                }) { Text("Resend email", color = Color.White) }
+                TextButton(onClick = onCancel) { Text("Cancel", color = Color.Gray) }
+            }
+        }
+    )
+}
+
+private suspend fun succeeded(task: Task<*>): Boolean = suspendCancellableCoroutine { waiting ->
+    task.addOnCompleteListener { waiting.resume(it.isSuccessful) }
 }

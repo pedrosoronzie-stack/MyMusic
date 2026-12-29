@@ -433,7 +433,6 @@ fun ProfileMenu(
         "Recents" -> RecentsPage(back) { onPlay(it); onDismiss() }
         else -> SettingsPage(back, { page = it }, onClearSearches, onClearRecent) {
             signOut(context)
-            settingsPrefs(context).edit().putBoolean("welcomed", false).apply()
             onDismiss()
         }
     }

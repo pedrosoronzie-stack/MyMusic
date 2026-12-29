@@ -11,8 +11,10 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.material.icons.filled.*
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.gestures.scrollBy
-import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PlayCircle
@@ -50,6 +52,8 @@ object Downloads {
     private val http = OkHttpClient()
     private val slots = Semaphore(2)
     private const val CHUNK = 1_000_000L
+    // Wait before each try, in milliseconds. The first try starts at once.
+    private val retryPauses = longArrayOf(0, 3_000, 8_000, 20_000, 45_000).toList()
 
     // url -> percent, or -1 if it failed
     val progress = mutableStateMapOf<String, Int>()
@@ -65,38 +69,57 @@ object Downloads {
         val target = file(app, song.url)
         if (target.exists() || (progress[song.url] ?: -1) >= 0) return
         progress[song.url] = 0
-        scope.launch { slots.withPermit {
-            val part = File(target.path + ".part")
-            try {
-                val stream = YouTubeMusicClient.getAudioStreamUrl(song.url) ?: error("No audio")
-                val agent = if (YoutubeParsingHelper.isVisionOsStreamingUrl(stream))
-                    YoutubeParsingHelper.getVisionOsUserAgent(null) else "Mozilla/5.0"
-                part.outputStream().use { out ->
-                    var done = 0L
-                    var total = Long.MAX_VALUE
-                    // Small pieces, because YouTube slows or rejects one big request
-                    while (done < total) {
-                        val request = Request.Builder().url(stream).header("User-Agent", agent)
-                            .header("Range", "bytes=$done-${done + CHUNK - 1}").build()
-                        http.newCall(request).execute().use { r ->
-                            check(r.code == 206) { "HTTP ${r.code}" }
-                            total = r.header("Content-Range")!!.substringAfter('/').toLong()
-                            val bytes = r.body!!.bytes()
-                            check(bytes.isNotEmpty())
-                            out.write(bytes)
-                            done += bytes.size
-                        }
-                        progress[song.url] = (done * 100 / total).toInt()
-                    }
+        scope.launch {
+            // A dropped connection or a busy server shouldn't need a second tap, so try again
+            for (pause in retryPauses) {
+                delay(pause)
+                // The wait is outside the slot, so other songs keep downloading meanwhile
+                if (slots.withPermit { fetch(app, song, target) }) {
+                    progress.remove(song.url)
+                    logDownload(app, song)
+                    if (song.durationSeconds > 0) runCatching { LyricsRepo.load(app, song, song.durationSeconds) }
+                    return@launch
                 }
-                check(part.renameTo(target))
-                progress.remove(song.url)
-                if (song.durationSeconds > 0) runCatching { LyricsRepo.load(app, song, song.durationSeconds) }
-            } catch (_: Exception) {
-                part.delete()
-                progress[song.url] = -1
+                progress[song.url] = 0
             }
-        } }
+            progress[song.url] = -1
+        }
+    }
+
+    /** One attempt. True if the whole song was saved. */
+    private suspend fun fetch(app: Context, song: SongItem, target: File): Boolean {
+        val part = File(target.path + ".part")
+        return try {
+            val stream = YouTubeMusicClient.getAudioStreamUrl(song.url) ?: error("No audio")
+            val agent = if (YoutubeParsingHelper.isVisionOsStreamingUrl(stream))
+                YoutubeParsingHelper.getVisionOsUserAgent(null) else "Mozilla/5.0"
+            part.outputStream().use { out ->
+                var done = 0L
+                var total = Long.MAX_VALUE
+                // Small pieces, because YouTube slows or rejects one big request
+                while (done < total) {
+                    val request = Request.Builder().url(stream).header("User-Agent", agent)
+                        .header("Range", "bytes=$done-${done + CHUNK - 1}").build()
+                    http.newCall(request).execute().use { r ->
+                        check(r.code == 206) { "HTTP ${r.code}" }
+                        total = r.header("Content-Range")!!.substringAfter('/').toLong()
+                        val bytes = r.body!!.bytes()
+                        check(bytes.isNotEmpty())
+                        out.write(bytes)
+                        done += bytes.size
+                    }
+                    progress[song.url] = (done * 100 / total).toInt()
+                }
+            }
+            check(part.renameTo(target))
+            true
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            android.util.Log.w("FreeFy", "Download failed: ${song.title}", e)
+            part.delete()
+            false
+        }
     }
 }
 
@@ -143,14 +166,13 @@ fun CollectionScreen(
     onReorder: ((List<SongItem>) -> Unit)?,
     onTogglePlay: () -> Unit,
     onDownloadAll: () -> Unit,
-    onQueue: (SongItem) -> Unit
+    onRestore: (List<SongItem>) -> Unit = {} // Downloads page only
 ) {
     val context = LocalContext.current
     fun saved(song: SongItem) = Downloads.progress[song.url] == null && Downloads.file(context, song.url).exists()
     var sort by remember { mutableStateOf("Custom order") }
     var sortMenu by remember { mutableStateOf(false) }
-    var selecting by remember { mutableStateOf(false) }
-    var selected by remember { mutableStateOf(emptySet<String>()) }
+    var reordering by remember { mutableStateOf(false) }
     val shown = remember(songs, sort) {
         when (sort) {
             "Title" -> songs.sortedBy { it.title.lowercase() }
@@ -171,11 +193,28 @@ fun CollectionScreen(
             songs.isNotEmpty() && songs.all { it.url !in active && Downloads.file(context, it.url).exists() }
         }
     }
+    // Songs you downloaded before whose files are gone, for example after reinstalling
+    val cloud by produceState<List<SongItem>?>(null, downloads) {
+        if (downloads) value = cloudDownloads(context)
+    }
+    val missing by produceState(emptyList<SongItem>(), songs, cloud, Downloads.progress.size) {
+        val active = Downloads.progress.filterValues { it >= 0 }.keys.toSet()
+        value = if (!downloads) emptyList() else withContext(Dispatchers.IO) {
+            (songs + cloud.orEmpty()).distinctBy { it.url }
+                .filter { it.url !in active && !wasRemoved(context, it.url) && !Downloads.file(context, it.url).exists() }
+        }
+    }
+    // With syncing on, also save the songs that were downloaded before it was turned on
+    LaunchedEffect(cloud) {
+        val saved = cloud?.map { it.url }?.toSet() ?: return@LaunchedEffect
+        songs.filter { it.url !in saved && Downloads.file(context, it.url).exists() }
+            .forEach { logDownload(context, it) }
+    }
     val index = shown.indexOfFirst { it.url == currentUrl }
     val playingHere = index >= 0 && NowPlaying.playing
-    val canDrag = onReorder != null && sort == "Custom order" && !selecting
+    val canDrag = reordering && onReorder != null && sort == "Custom order" && !Selection.active
 
-    // Long-press drag to reorder
+    // In reorder mode, drag the handle on a row
     val latest by rememberUpdatedState(songs)
     var dragged by remember { mutableStateOf<String?>(null) }
     var offset by remember { mutableFloatStateOf(0f) }
@@ -184,6 +223,7 @@ fun CollectionScreen(
     val scope = rememberCoroutineScope()
     val top = rememberCoverColor(songs.firstOrNull()?.thumbnailUrl)
 
+    SelectableList(shown)
     LazyColumn(Modifier.fillMaxSize(), list, contentPadding = PaddingValues(bottom = 16.dp + LocalBarHeight.current)) {
         item {
             Column(Modifier.background(Brush.verticalGradient(listOf(top, Color(0xFF121212))))
@@ -196,7 +236,12 @@ fun CollectionScreen(
                     else clock(lengths.sum())
                 }
                 Row(Modifier.fillMaxWidth().padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    IconButton(onClick = onDownloadAll) {
+                    if (downloads) {
+                        if (missing.isNotEmpty()) OutlinedButton(onClick = { onRestore(missing) }) {
+                            Icon(Icons.Filled.ArrowCircleDown, null, Modifier.padding(end = 8.dp), tint = Color.White)
+                            Text("Download all (${missing.size})", color = Color.White)
+                        }
+                    } else IconButton(onClick = onDownloadAll) {
                         Icon(Icons.Filled.ArrowCircleDown, "Download all",
                             tint = if (allSaved) Color(0xFF1DB954) else Color.LightGray)
                     }
@@ -212,21 +257,7 @@ fun CollectionScreen(
                             Modifier.size(56.dp), tint = Color(0xFF1DB954))
                     }
                 }
-                if (selecting) Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    ActionChip(Icons.Filled.Close, "Done") { selecting = false; selected = emptySet() }
-                    ActionChip(Icons.Filled.QueueMusic, "Queue") {
-                        shown.filter { it.url in selected }.asReversed().forEach(onQueue)
-                        selecting = false; selected = emptySet()
-                    }
-                    if (title != "My Top 100") ActionChip(Icons.Filled.Delete, "Remove") {
-                        shown.filter { it.url in selected }.forEach {
-                            if (downloads) Downloads.file(context, it.url).delete()
-                        }
-                        if (downloads) shown.filter { it.url in selected }.forEach(onDelete)
-                        else onReorder?.invoke(songs.filterNot { it.url in selected })
-                        selecting = false; selected = emptySet()
-                    }
-                } else Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(Modifier.horizontalScroll(rememberScrollState()), Arrangement.spacedBy(8.dp)) {
                     if (onAdd != null) ActionChip(Icons.Filled.Add, "Add", onAdd)
                     Box {
                         ActionChip(Icons.Filled.SwapVert, "Sort") { sortMenu = true }
@@ -237,7 +268,14 @@ fun CollectionScreen(
                             }
                         }
                     }
-                    ActionChip(Icons.Filled.Checklist, "Select") { selecting = true }
+                    ActionChip(Icons.Filled.Checklist, "Select") { reordering = false; Selection.start() }
+                    if (onReorder != null) ActionChip(
+                        if (reordering) Icons.Filled.Check else Icons.Filled.DragHandle,
+                        if (reordering) "Done" else "Reorder"
+                    ) {
+                        sort = "Custom order"
+                        reordering = !reordering
+                    }
                 }
             }
         }
@@ -245,7 +283,7 @@ fun CollectionScreen(
         items(shown, key = { it.url }) { song ->
             val percent = Downloads.progress[song.url]
             val drag = if (!canDrag) Modifier else Modifier.pointerInput(song.url) {
-                detectDragGesturesAfterLongPress(
+                detectDragGestures(
                     onDragStart = { dragged = song.url; offset = 0f },
                     onDragEnd = { dragged = null },
                     onDragCancel = { dragged = null }
@@ -270,12 +308,9 @@ fun CollectionScreen(
             Box(Modifier.onSizeChanged { rowHeight = it.height }
                 .zIndex(if (dragged == song.url) 1f else 0f)
                 .graphicsLayer { translationY = if (dragged == song.url) offset else 0f }
-                .background(if (dragged == song.url) Color(0xFF2A2A2A) else Color.Transparent)
-                .then(drag)) {
+                .background(if (dragged == song.url) Color(0xFF2A2A2A) else Color.Transparent)) {
                 TrackRow(song, {
-                    if (selecting) Checkbox(song.url in selected, { on ->
-                        selected = if (on) selected + song.url else selected - song.url
-                    })
+                    if (canDrag) Icon(Icons.Filled.DragHandle, "Drag to move", drag.padding(12.dp), tint = Color.Gray)
                     else if (downloads) {
                         if (percent != null && percent >= 0) Text("$percent%", color = Color.Gray)
                         else {
@@ -291,10 +326,7 @@ fun CollectionScreen(
                     } else IconButton(onClick = { onOptions(song) }) {
                         Icon(Icons.Filled.MoreVert, "Options", tint = Color.Gray)
                     }
-                }) {
-                    if (selecting) selected = if (song.url in selected) selected - song.url else selected + song.url
-                    else onPlay(song, shown)
-                }
+                }) { onPlay(song, shown) }
             }
         }
     }

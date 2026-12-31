@@ -11,7 +11,17 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import org.schabi.newpipe.extractor.stream.AudioStream
+import org.schabi.newpipe.extractor.stream.DeliveryMethod
 import kotlinx.coroutines.withContext
 import org.schabi.newpipe.extractor.InfoItem
 import org.schabi.newpipe.extractor.ListExtractor.InfoItemsPage
@@ -87,12 +97,22 @@ object YouTubeMusicClient {
     /** Official uploads that YouTube Music doesn't list as songs, such as label releases. */
     private suspend fun releases(query: String, words: List<String>): List<SongItem> = withContext(Dispatchers.IO) {
         try {
-            // Trusted channel names only, so no extra request per video
-            items(query, "videos").filterIsInstance<StreamInfoItem>()
-                .filter {
-                    val uploader = it.uploaderName.orEmpty()
-                    isSong(it) && (musicChannel.containsMatchIn(uploader) || labelChannel.matches(uploader))
-                }
+            val videos = items(query, "videos").filterIsInstance<StreamInfoItem>()
+
+            // 1. Channels we know by name: no extra request per video
+            val trusted = videos.filter { isSong(it) && trustedChannel(it.uploaderName.orEmpty()) }
+
+            // 2. Artist and label channels we don't know by name (TheFatRat, Alan Walker...): a verified
+            //    channel, an "Artist - Title" name and a song length. YouTube's own Music category then
+            //    decides. At most a handful are checked, and every answer is remembered.
+            val unknown = videos.filter {
+                it !in trusted && it.isUploaderVerified && it.duration in 90L..600L &&
+                        artistTitle.containsMatchIn(it.name) &&
+                        !otherWords.containsMatchIn(it.name) && !listWords.containsMatchIn(it.name)
+            }.take(6)
+            val confirmed = onlyMusic(unknown.map { it.toSong() }).map { it.url }.toSet()
+
+            (trusted + unknown.filter { it.toSong().url in confirmed })
                 .map { it.toSong() }
                 .filter { song -> words.all { "${song.title} ${song.artist}".lowercase().contains(it) } }
         } catch (e: CancellationException) {
@@ -102,9 +122,18 @@ object YouTubeMusicClient {
         }
     }
 
+    // Whole channel name must match. Add a label here and its uploads show up in search.
     private val labelChannel = Regex(
-        "NoCopyrightSounds|NCS|Trap Nation|Monstercat.*|Proximity|MrSuicideSheep", RegexOption.IGNORE_CASE
+        "NoCopyrightSounds|NCS.*|Trap Nation.*|Trap City.*|Chill Nation.*|Bass Nation.*|Monstercat.*|Proximity|" +
+                "MrSuicideSheep|TheFatRat|Majestic Casual|Selected\\.?|Ultra Music|Spinnin'? Records.*|" +
+                "Armada Music|Mad Decent|UKF.*|Liquicity|Sony Music.*|Universal Music.*|Warner Music.*",
+        RegexOption.IGNORE_CASE
     )
+
+    /** "Artist - Title", with a normal, en or em dash. */
+    private val artistTitle = Regex("^.{2,60}\\s[-\u2013\u2014]\\s.{2,}")
+
+    private fun trustedChannel(name: String) = musicChannel.containsMatchIn(name) || labelChannel.matches(name)
     private val categories = ConcurrentHashMap<String, Boolean>()
     private val lookups = Executors.newFixedThreadPool(6)
 
@@ -364,18 +393,105 @@ object YouTubeMusicClient {
 
     @Volatile var dataSaver = false
 
-    suspend fun getAudioStreamUrl(videoUrl: String): String? = withContext(Dispatchers.IO) {
+    // ---------------------------------------------------------------------------------------
+    // Audio links. Looking one up costs a few round trips to YouTube, so a link is kept in memory
+    // until shortly before YouTube's own expiry, and one lookup is shared by everyone asking.
+    // ---------------------------------------------------------------------------------------
+
+    private class CachedStream(val url: String, val expiresAt: Long)
+
+    private val streamCache = ConcurrentHashMap<String, CachedStream>()
+    private val resolving = ConcurrentHashMap<String, Deferred<String?>>()
+    private val resolveScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val prefetchSlots = Semaphore(2)
+
+    // A link is treated as expired this long before YouTube says so, so a long song never starts on a dying link
+    private const val EXPIRY_MARGIN_MS = 15 * 60_000L
+    private const val FALLBACK_LIFETIME_MS = 30 * 60_000L
+
+    /** A still-valid link from memory, or null. Never touches the network. */
+    fun cachedAudioStreamUrl(videoUrl: String): String? =
+        streamCache[videoUrl]?.takeIf { it.expiresAt > System.currentTimeMillis() }?.url
+
+    /** Drop one link (for example after YouTube rejected it). */
+    fun forgetStream(videoUrl: String) {
+        streamCache.remove(videoUrl)
+    }
+
+    /** Drop every link (for example when the audio quality setting changes). */
+    fun clearStreamCache() {
+        streamCache.clear()
+    }
+
+    suspend fun getAudioStreamUrl(videoUrl: String): String? {
+        cachedAudioStreamUrl(videoUrl)?.let { return it }
+
+        // Playing a song and prefetching it at the same moment share one lookup
+        val mine = resolveScope.async(start = CoroutineStart.LAZY) { resolveAudioStream(videoUrl) }
+        val running = resolving.putIfAbsent(videoUrl, mine)
+        if (running != null) {
+            mine.cancel()
+            return running.await()
+        }
+        mine.invokeOnCompletion { resolving.remove(videoUrl, mine) }
+        mine.start()
+        // If the caller gives up (the user skipped), the lookup still finishes and fills the cache
+        return mine.await()
+    }
+
+    private fun resolveAudioStream(videoUrl: String): String? {
         init()
-        val streamExtractor: StreamExtractor = ServiceList.YouTube.getStreamExtractor(videoUrl)
-        streamExtractor.fetchPage()
+        val started = System.nanoTime()
+        val extractor: StreamExtractor = ServiceList.YouTube.getStreamExtractor(videoUrl)
+        extractor.fetchPage()
+        val fetched = System.nanoTime()
 
-        // Pick the highest bitrate audio-only stream (m4a / webm / opus)
-        val bestAudio = streamExtractor.audioStreams
-            .filter { it.isUrl && it.deliveryMethod == org.schabi.newpipe.extractor.stream.DeliveryMethod.PROGRESSIVE_HTTP }
-            .let { list ->
-                if (dataSaver) list.filter { it.averageBitrate > 0 }.minByOrNull { it.averageBitrate } ?: list.firstOrNull() else list.maxByOrNull { it.averageBitrate }
+        val stream = pickAudio(extractor.audioStreams) ?: return null
+        val url = stream.content
+        streamCache[videoUrl] = CachedStream(url, expiryOf(url))
+        Log.d(
+            "FreeFy",
+            "Link ready in ${(fetched - started) / 1_000_000} ms (itag ${stream.itag}, ${stream.averageBitrate} bps): $videoUrl"
+        )
+        return url
+    }
+
+    /** Audio-only streams. Opus (itag 251) first, M4A (itag 140) as the fallback, then the best bitrate. */
+    private fun pickAudio(streams: List<AudioStream>): AudioStream? {
+        val playable = streams.filter { it.isUrl && it.deliveryMethod == DeliveryMethod.PROGRESSIVE_HTTP }
+        if (dataSaver) {
+            return playable.filter { it.averageBitrate > 0 }.minByOrNull { it.averageBitrate } ?: playable.firstOrNull()
+        }
+        return playable.firstOrNull { it.itag == 251 }
+            ?: playable.firstOrNull { it.itag == 140 }
+            ?: playable.maxByOrNull { it.averageBitrate }
+    }
+
+    /** YouTube puts the expiry (seconds since 1970) in the link itself. */
+    private fun expiryOf(url: String): Long {
+        val expire = url.toHttpUrlOrNull()?.queryParameter("expire")?.toLongOrNull()
+        return if (expire != null) expire * 1000 - EXPIRY_MARGIN_MS
+        else System.currentTimeMillis() + FALLBACK_LIFETIME_MS
+    }
+
+    /** Looks these songs up in the background, two at a time, so tapping one starts faster. Never throws. */
+    fun prefetch(urls: List<String>) {
+        urls.filter { cachedAudioStreamUrl(it) == null && !resolving.containsKey(it) }.forEach { url ->
+            resolveScope.launch {
+                prefetchSlots.withPermit {
+                    try {
+                        getAudioStreamUrl(url)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                    }
+                }
             }
+        }
+    }
 
-        bestAudio?.content
+    /** The first few songs of a list, skipping ones already saved on the phone. */
+    fun prefetchTop(context: android.content.Context, songs: List<SongItem>, count: Int = 3) {
+        prefetch(songs.map { it.url }.filter { !Downloads.file(context, it).exists() }.take(count))
     }
 }

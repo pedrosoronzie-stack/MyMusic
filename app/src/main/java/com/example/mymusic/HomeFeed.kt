@@ -23,7 +23,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
 
-private val http = OkHttpClient.Builder().callTimeout(10, TimeUnit.SECONDS).build()
+private val http = Http.client.newBuilder().callTimeout(10, TimeUnit.SECONDS).build()
 private val year = Calendar.getInstance().get(Calendar.YEAR)
 
 // One song, not an hour-long mix

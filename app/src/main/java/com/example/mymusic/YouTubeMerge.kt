@@ -23,12 +23,7 @@ fun mergeYouTube(
         if (!mine.id.startsWith("yt_")) return@mapNotNull mine
         val before = seen[mine.id]
         val theirs = incoming[mine.id]
-        if (theirs == null) {
-            // Gone from YouTube: only what was added in the app survives
-            nowSeen[mine.id] = emptySet()
-            val own = mine.songs.filter { before == null || videoKey(it.url) !in before }
-            return@mapNotNull if (own.isEmpty()) null else mine.copy(songs = own)
-        }
+        if (theirs == null) return@mapNotNull mine // not readable right now: leave it alone
         val theirKeys = theirs.songs.mapTo(HashSet()) { videoKey(it.url) }
         val myKeys = mine.songs.mapTo(HashSet()) { videoKey(it.url) }
         val kept = mine.songs.filter {

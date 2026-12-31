@@ -54,7 +54,7 @@ import org.schabi.newpipe.extractor.services.youtube.YoutubeParsingHelper
 
 object Downloads {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val http = OkHttpClient()
+    private val http = Http.client
     private val slots = Semaphore(2)
     private const val CHUNK = 1_000_000L
     // Wait before each try, in milliseconds. The first try starts at once.

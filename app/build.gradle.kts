@@ -14,8 +14,8 @@ android {
         applicationId = "com.example.mymusic"
         minSdk = 24
         targetSdk = 37
-        versionCode = 5
-        versionName = "1.4"
+        versionCode = 7
+        versionName = "1.6"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -53,6 +53,7 @@ dependencies {
     val media3Version = "1.11.1"
     implementation("androidx.media3:media3-exoplayer:$media3Version")
     implementation("androidx.media3:media3-session:$media3Version")
+    implementation("androidx.media3:media3-datasource-okhttp:$media3Version")
     implementation("androidx.media3:media3-ui-compose-material3:$media3Version")
 
     // Live tester presence
@@ -64,8 +65,8 @@ dependencies {
     implementation("com.google.mlkit:translate:17.0.3")
     implementation("com.google.mlkit:language-id:17.0.6")
 
-    // Google account sign-in
-    implementation("com.google.android.gms:play-services-auth:21.3.0")
+    // Background playlist refresh
+    implementation("androidx.work:work-runtime-ktx:2.10.0")
 
     // Coil 3 for loading album art thumbnails (requires coil-network-okhttp!)
     implementation("io.coil-kt.coil3:coil-compose:3.1.0")

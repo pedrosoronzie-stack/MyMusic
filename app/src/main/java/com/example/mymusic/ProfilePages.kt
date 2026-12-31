@@ -288,7 +288,7 @@ fun SettingsPage(
                 row("Account", "Manage", "Change password", "Needs your current password",
                     onClick = { password = true })
             } else {
-                row("Account", "Account details", "Password", "Not set. You sign in with Google")
+                row("Account", "Account details", "Password", "Not set yet")
                 row("Account", "Manage", "Set a password", "We'll email you a link to create one", onClick = {
                     FirebaseAuth.getInstance().sendPasswordResetEmail(email.orEmpty()).addOnCompleteListener {
                         note = if (it.isSuccessful) "Check your email (and spam) for the link. Then log in again."
@@ -297,10 +297,10 @@ fun SettingsPage(
                 })
             }
             row("Account", "Manage", "Edit profile", "Name and photo", onClick = { onOpen("edit") })
-            row("Account", "Manage", "Sync playlists", "Bring in your YouTube playlists", onClick = { onOpen("account") })
+            row("Account", "Manage", "Import YouTube playlists", "Paste or share a playlist link", onClick = { onOpen("import") })
             row("Account", "Manage", "Log out", "Your library stays saved for next time", onClick = onLogOut)
         } else {
-            row("Account", "Guest mode", "Log in or sign up", "Email or Google",
+            row("Account", "Guest mode", "Log in or sign up", "Email and password",
                 onClick = { onOpen("account") })
             row("Account", "Guest mode", "Edit profile", "Name and photo", onClick = { onOpen("edit") })
         }
@@ -411,7 +411,6 @@ fun WelcomeScreen(recheck: Boolean, onImport: (List<UserPlaylist>) -> Unit) {
     val account = remember { context.getSharedPreferences("account", 0) }
     var show by remember { mutableStateOf(!prefs.getBoolean("welcomed", false) && account.getString("name", null) == null) }
     var signUp by remember { mutableStateOf<Boolean?>(null) } // null = closed
-    var google by remember { mutableStateOf(false) }
     LaunchedEffect(recheck) {
         if (!recheck) show = !prefs.getBoolean("welcomed", false) && account.getString("name", null) == null
     }
@@ -431,12 +430,7 @@ fun WelcomeScreen(recheck: Boolean, onImport: (List<UserPlaylist>) -> Unit) {
             Text("All your songs.\nFree on FreeFy.", Modifier.padding(vertical = 24.dp), color = Color.White,
                 fontSize = 28.sp, lineHeight = 34.sp, fontWeight = FontWeight.ExtraBold, textAlign = TextAlign.Center)
             Spacer(Modifier.weight(1f))
-            Button(onClick = { google = true }, Modifier.fillMaxWidth().height(52.dp),
-                colors = ButtonDefaults.buttonColors(Color.White, Color.Black)) {
-                Text("G", color = Color(0xFF4285F4), fontSize = 20.sp, fontWeight = FontWeight.Black)
-                Text("  Continue with Google", fontWeight = FontWeight.Bold)
-            }
-            Button(onClick = { signUp = true }, Modifier.fillMaxWidth().padding(top = 12.dp).height(52.dp),
+            Button(onClick = { signUp = true }, Modifier.fillMaxWidth().height(52.dp),
                 colors = ButtonDefaults.buttonColors(green, Color.Black)) {
                 Text("Sign up with email", fontWeight = FontWeight.Bold)
             }
@@ -447,8 +441,6 @@ fun WelcomeScreen(recheck: Boolean, onImport: (List<UserPlaylist>) -> Unit) {
             Spacer(Modifier.height(32.dp))
         }
     }
-    if (google) AccountDialog(onDismiss = { google = false }, onImport = onImport,
-        onGuest = { google = false; done() }, startGoogle = true)
     signUp?.let { start ->
         AuthFlow(start, onImport, onGuest = { signUp = null; done() }, onClose = { signUp = null })
     }

@@ -126,7 +126,7 @@ private class DiskStore(context: Context) : LyricsStore {
 }
 
 object LyricsRepo {
-    private val http = OkHttpClient.Builder().callTimeout(12, TimeUnit.SECONDS).build()
+    private val http = Http.client.newBuilder().callTimeout(12, TimeUnit.SECONDS).build()
 
     /** Checked after the phone's copy and before searching online. Not set up yet. */
     var community: LyricsStore? = null

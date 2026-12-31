@@ -7,14 +7,11 @@ import org.schabi.newpipe.extractor.downloader.Request
 import org.schabi.newpipe.extractor.downloader.Response
 import org.schabi.newpipe.extractor.exceptions.ReCaptchaException
 import java.io.IOException
-import java.util.concurrent.TimeUnit
 
-class NewPipeDownloader private constructor(builder: OkHttpClient.Builder) : Downloader() {
+class NewPipeDownloader private constructor() : Downloader() {
 
-    private val client: OkHttpClient = builder
-        .readTimeout(10, TimeUnit.SECONDS)
-        .connectTimeout(10, TimeUnit.SECONDS)
-        .build()
+    // Shared with ExoPlayer and the downloader (one connection pool)
+    private val client: OkHttpClient = Http.client
 
     @Throws(IOException::class, ReCaptchaException::class)
     override fun execute(request: Request): Response {
@@ -69,7 +66,7 @@ class NewPipeDownloader private constructor(builder: OkHttpClient.Builder) : Dow
 
         fun getInstance(): NewPipeDownloader {
             return instance ?: synchronized(this) {
-                instance ?: NewPipeDownloader(OkHttpClient.Builder()).also { instance = it }
+                instance ?: NewPipeDownloader().also { instance = it }
             }
         }
     }

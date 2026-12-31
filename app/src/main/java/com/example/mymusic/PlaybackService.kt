@@ -2,7 +2,6 @@ package com.example.mymusic
 
 import android.content.Intent
 import android.content.Context
-import android.net.Uri
 import android.media.audiofx.Equalizer
 import androidx.media3.exoplayer.source.ShuffleOrder
 import kotlin.math.PI
@@ -14,15 +13,10 @@ import android.os.SystemClock
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.datasource.HttpDataSource
-import org.schabi.newpipe.extractor.services.youtube.YoutubeParsingHelper
-import androidx.media3.datasource.DefaultDataSource
-import androidx.media3.datasource.ResolvingDataSource
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
-import java.io.IOException
-import java.util.concurrent.ConcurrentHashMap
-import kotlinx.coroutines.runBlocking
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
@@ -53,35 +47,23 @@ class PlaybackService : MediaSessionService() {
             .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
             .build()
 
-        // Looks up the real audio link only when a track is about to load
-        val cache = ConcurrentHashMap<String, Pair<String, Long>>()
-        val resolver = ResolvingDataSource.Factory(DefaultDataSource.Factory(this)) { spec ->
-            val page = spec.uri.toString()
-            val saved = Downloads.file(this, page)
-            if (saved.exists()) return@Factory spec.withUri(Uri.fromFile(saved)) // plays offline
-            if ("youtube.com" !in page && "youtu.be" !in page) return@Factory spec
-            val now = System.currentTimeMillis()
-            val stream = cache[page]?.takeIf { now - it.second < 3_600_000 }?.first
-                ?: try {
-                    runBlocking { YouTubeMusicClient.getAudioStreamUrl(page) }
-                } catch (e: Exception) {
-                    throw IOException("Couldn't load this track: ${e.message}", e)
-                }?.also { cache[page] = it to now }
-                ?: throw IOException("Track unavailable or age-restricted")
-            val userAgent = if (YoutubeParsingHelper.isVisionOsStreamingUrl(stream))
-                YoutubeParsingHelper.getVisionOsUserAgent(null)
-            else "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0"
-            spec.buildUpon()
-                .setUri(Uri.parse(stream))
-                .setHttpRequestHeaders(spec.httpRequestHeaders + ("User-Agent" to userAgent))
-                .build()
-        }
+        // Saved songs play from their file. Everything else goes through the disk cache,
+        // and only a cache miss asks YouTube for the real audio link (see AudioCache).
+        val dataSources = AudioCache.dataSourceFactory(this)
+
+        // Start playing after about half a second of audio (the default waits 2.5 s),
+        // then keep a healthy buffer ahead: 20 s minimum, 60 s maximum.
+        fun loadControl() = DefaultLoadControl.Builder()
+            .setBufferDurationsMs(20_000, 60_000, 500, 1_500)
+            .setPrioritizeTimeOverSizeThresholds(true)
+            .build()
 
         // Two identical players: one plays while the other gets the next song ready
         val retries = mutableMapOf<String, Int>()
         fun makePlayer(focus: Boolean): ExoPlayer {
             val p = ExoPlayer.Builder(this)
-                .setMediaSourceFactory(DefaultMediaSourceFactory(resolver))
+                .setMediaSourceFactory(DefaultMediaSourceFactory(dataSources))
+                .setLoadControl(loadControl())
                 .setAudioAttributes(audioAttributes, focus)
                 .setHandleAudioBecomingNoisy(true) // Auto-pauses if headphones disconnect
                 .build()
@@ -93,7 +75,7 @@ class PlaybackService : MediaSessionService() {
                     val tries = retries[id] ?: 0
                     if (code == 403 && tries < 2) {
                         retries[id] = tries + 1
-                        cache.remove(id)
+                        YouTubeMusicClient.forgetStream(id)
                         p.prepare()
                     }
                 }
@@ -128,6 +110,7 @@ class PlaybackService : MediaSessionService() {
         var startedAt = -1L
         var length = cross
         var incoming: String? = null
+        var warmed = ""
 
         fun clearSpare() {
             spare.stop()
@@ -184,7 +167,7 @@ class PlaybackService : MediaSessionService() {
                 val saver = prefs.getBoolean("dataSaver", false)
                 if (saver != YouTubeMusicClient.dataSaver) {
                     YouTubeMusicClient.dataSaver = saver
-                    cache.clear()
+                    YouTubeMusicClient.clearStreamCache()
                     clearSpare()
                 }
                 val eqOn = prefs.getBoolean("eqOn", false)
@@ -213,6 +196,14 @@ class PlaybackService : MediaSessionService() {
                             .putExtra("track", meta.title?.toString())
                             .putExtra("artist", meta.artist?.toString())
                             .putExtra("playing", active.isPlaying))
+                    }
+                }
+                // Get the next song ready in the background: its link, and its first minute on disk
+                if (active.playbackState == Player.STATE_READY && active.nextMediaItemIndex != C.INDEX_UNSET) {
+                    val next = active.getMediaItemAt(active.nextMediaItemIndex).mediaId
+                    if (next != warmed) {
+                        warmed = next
+                        AudioCache.warm(this@PlaybackService, next)
                     }
                 }
                 val position = active.currentPosition

@@ -376,7 +376,7 @@ fun ProfileMenu(
                         }
                     }
                     HorizontalDivider()
-                    DrawerRow(Icons.Filled.Add, "Account", "account")
+                    DrawerRow(Icons.Filled.Add, "Import YouTube playlists", "import")
                     DrawerRow(Icons.Filled.Insights, "Listening stats", "Statistics")
                     DrawerRow(Icons.Filled.History, "Recents", "Recents")
                     DrawerRow(Icons.Filled.Campaign, "Your updates", "update")
@@ -423,9 +423,13 @@ fun ProfileMenu(
     when (val current = page) {
         null -> {}
         "edit" -> EditProfileDialog(back)
+        "import" -> LaunchedEffect(Unit) {
+            ImportRequest.link = ""
+            page = null
+        }
         "account" -> {
             val signedIn = remember { context.getSharedPreferences("account", 0).getString("name", null) != null }
-            if (signedIn) AccountDialog(onDismiss = back, onImport = onImport)
+            if (signedIn) LaunchedEffect(Unit) { page = "import" }
             else AuthFlow(false, onImport, onGuest = back, onClose = back)
         }
         "update" -> UpdateDialog(manual = true, onDismiss = back)

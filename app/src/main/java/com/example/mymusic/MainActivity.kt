@@ -96,12 +96,18 @@ private val CardDark = Color(0xFF1E1E1E)
 private val MutedText = Color(0xFFB3B3B3)
 
 class MainActivity : ComponentActivity() {
+    override fun onNewIntent(intent: android.content.Intent) {
+        super.onNewIntent(intent)
+        ImportRequest.receive(intent)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         YouTubeMusicClient.restore(this)
         ChartSettings.restore(this)
         resetDownloadSyncOnNewInstall(this)
+        if (savedInstanceState == null) ImportRequest.receive(intent)
         setContent {
             MyMusicTheme {
                 Surface(
@@ -289,6 +295,9 @@ fun MusicPlayerApp() {
     LaunchedEffect(playlists) { store.savePlaylists(playlists) }
     val youtube = rememberYouTubeSync(store, playlists) { fetched ->
         playlists = applyYouTube(store, playlists, fetched, restoreDeleted = false)
+    }
+    PlaylistImportHost(playlists) { imported ->
+        playlists = applyYouTube(store, playlists, imported, restoreDeleted = true)
     }
     LaunchedEffect(recentSearches) { store.saveSearches(recentSearches) }
 
@@ -509,7 +518,12 @@ fun MusicPlayerApp() {
     }
 
     // Spotify-style autoplay: top up the queue when the last track starts
+    // A queue made only of downloaded songs loops and never adds online songs
+    fun isOfflineQueue(queue: List<SongItem>) =
+        queue.isNotEmpty() && queue.all { Downloads.file(context, it.url).exists() }
+
     fun autoplayIfLast(song: SongItem) {
+        if (isOfflineQueue(currentQueue)) return
         if (!settingsPrefs(context).getBoolean("autoplay", true)) return
         val controller = mediaController ?: return
         if (controller.currentMediaItemIndex < controller.mediaItemCount - 1) return
@@ -543,8 +557,11 @@ fun MusicPlayerApp() {
                 PlaybackService.fadeOut()
                 delay(150L)
             }
-            val index = queue.indexOfFirst { it.url == song.url }.coerceAtLeast(0)
-            currentQueue = queue
+            val onDownloads = currentTab == AppTab.LIBRARY && openPlaylistId == "_downloads" &&
+                    Downloads.file(context, song.url).exists()
+            val list = if (onDownloads) queue.filter { Downloads.file(context, it.url).exists() } else queue
+            val index = list.indexOfFirst { it.url == song.url }.coerceAtLeast(0)
+            currentQueue = list
             currentIndex = index
             currentSong = song
             currentPositionMs = 0L
@@ -553,7 +570,12 @@ fun MusicPlayerApp() {
             recordPlay(song)
 
             PlaybackService.cancelFadeOut()
-            controller.setMediaItems(queue.map { it.toMediaItem() }, index, 0L)
+            controller.repeatMode = when {
+                isRepeat -> Player.REPEAT_MODE_ONE
+                isOfflineQueue(list) -> Player.REPEAT_MODE_ALL
+                else -> Player.REPEAT_MODE_OFF
+            }
+            controller.setMediaItems(list.map { it.toMediaItem() }, index, 0L)
             controller.prepare()
             controller.play()
             autoplayIfLast(song)
@@ -794,9 +816,13 @@ fun MusicPlayerApp() {
         }
     }
 
-    LaunchedEffect(mediaController, isShuffle, isRepeat) {
+    LaunchedEffect(mediaController, isShuffle, isRepeat, currentQueue) {
         mediaController?.shuffleModeEnabled = isShuffle
-        mediaController?.repeatMode = if (isRepeat) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
+        mediaController?.repeatMode = when {
+            isRepeat -> Player.REPEAT_MODE_ONE
+            isOfflineQueue(currentQueue) -> Player.REPEAT_MODE_ALL
+            else -> Player.REPEAT_MODE_OFF
+        }
     }
 
     // Back closes the player, then search, then returns to Home

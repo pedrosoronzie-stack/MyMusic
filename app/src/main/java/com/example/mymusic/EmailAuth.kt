@@ -50,7 +50,7 @@ fun authError(e: Exception?): String = when (e) {
         else "That email already has an account. Try logging in."
     is java.io.IOException -> "No internet connection."
     is FirebaseAuthWeakPasswordException -> "Choose a stronger password."
-    is FirebaseAuthInvalidUserException, is FirebaseAuthInvalidCredentialsException -> "Wrong email or password."
+    is FirebaseAuthInvalidUserException, is FirebaseAuthInvalidCredentialsException -> "Wrong email or password. Used Google before? Tap Forgot password."
     is FirebaseNetworkException -> "No internet connection."
     is FirebaseTooManyRequestsException -> "Too many attempts. Wait a bit and try again."
     else -> e?.localizedMessage ?: "Something went wrong."
@@ -77,7 +77,7 @@ private fun saveAccount(context: Context, user: FirebaseUser, name: String?) {
         .putString("provider", "email").apply()
 }
 
-/** Sign up and log in, plus Google and guest. */
+/** Email sign up and log in, plus guest. */
 @Composable
 fun AuthFlow(
     startSignUp: Boolean,
@@ -86,10 +86,8 @@ fun AuthFlow(
     onClose: () -> Unit
 ) {
     var signUp by remember { mutableStateOf(startSignUp) }
-    var google by remember { mutableStateOf(false) }
-    if (google) AccountDialog(onDismiss = { google = false }, onImport = onImport, onGuest = onGuest, startGoogle = true)
-    else key(signUp) {
-        EmailAuthScreen(signUp, onClose, onSwitch = { signUp = !signUp }, onGoogle = { google = true }, onGuest = onGuest)
+    key(signUp) {
+        EmailAuthScreen(signUp, onClose, onSwitch = { signUp = !signUp }, onGuest = onGuest)
     }
 }
 
@@ -98,7 +96,6 @@ private fun EmailAuthScreen(
     signUp: Boolean,
     onBack: () -> Unit,
     onSwitch: () -> Unit,
-    onGoogle: () -> Unit,
     onGuest: () -> Unit
 ) {
     val context = LocalContext.current.applicationContext
@@ -221,9 +218,7 @@ private fun EmailAuthScreen(
                 modifier = Modifier.fillMaxWidth().padding(top = 16.dp).height(52.dp),
                 colors = ButtonDefaults.buttonColors(green, Color.Black)
             ) { Text(if (busy) "Please wait..." else if (signUp) "Sign up" else "Log in", fontWeight = FontWeight.Bold) }
-            OutlinedButton(onClick = onGoogle, Modifier.fillMaxWidth().padding(top = 12.dp).height(52.dp), enabled = !busy) {
-                Text("Continue with Google", color = Color.White, fontWeight = FontWeight.Bold)
-            }
+
             TextButton(onClick = onGuest, Modifier.align(Alignment.CenterHorizontally), enabled = !busy) {
                 Text("Continue as guest", color = Color.White)
             }

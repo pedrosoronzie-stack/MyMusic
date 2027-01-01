@@ -60,6 +60,8 @@ fun authError(e: Exception?): String = when (e) {
 fun signOut(context: Context) {
     ListenTogetherManager.instance.leave()
     PresenceManager.stop()
+    // Logging out also removes this account from "Switch account"
+    FirebaseAuth.getInstance().currentUser?.uid?.let { SavedAccounts.forget(context, it) }
     runCatching { FirebaseAuth.getInstance().signOut() }
     // Show the login screen again, and turn download syncing back off
     settingsPrefs(context).edit().putBoolean("welcomed", false).remove(SYNC_DOWNLOADS).apply()
@@ -83,17 +85,19 @@ fun AuthFlow(
     startSignUp: Boolean,
     onImport: (List<UserPlaylist>) -> Unit,
     onGuest: () -> Unit,
-    onClose: () -> Unit
+    onClose: () -> Unit,
+    adding: Boolean = false // true: add a second account, keeping this one until it works
 ) {
     var signUp by remember { mutableStateOf(startSignUp) }
     key(signUp) {
-        EmailAuthScreen(signUp, onClose, onSwitch = { signUp = !signUp }, onGuest = onGuest)
+        EmailAuthScreen(signUp, adding, onClose, onSwitch = { signUp = !signUp }, onGuest = onGuest)
     }
 }
 
 @Composable
 private fun EmailAuthScreen(
     signUp: Boolean,
+    adding: Boolean,
     onBack: () -> Unit,
     onSwitch: () -> Unit,
     onGuest: () -> Unit
@@ -118,13 +122,37 @@ private fun EmailAuthScreen(
         else -> null
     }
 
+    fun auth() = if (adding) SavedAccounts.loginAuth(context) else FirebaseAuth.getInstance()
+
+    // Makes the signed-in user the app's account
+    fun enter(result: AuthResult, user: FirebaseUser, profileName: String?, accountName: String?) {
+        if (!adding) {
+            createUserProfile(result, profileName)
+            saveAccount(context, user, accountName)
+            return
+        }
+        busy = true
+        SavedAccounts.remember(context)
+        ListenTogetherManager.instance.leave()
+        PresenceManager.stop()
+        FirebaseAuth.getInstance().updateCurrentUser(user).addOnCompleteListener {
+            busy = false
+            if (it.isSuccessful) {
+                createUserProfile(result, profileName)
+                saveAccount(context, user, accountName)
+                auth().signOut()
+                onBack()
+            } else message = authError(it.exception)
+        }
+    }
+
     fun submit() {
         problem(true)?.let { message = it; return }
         busy = true
         message = ""
         isNotice = false
         focus.clearFocus()
-        val auth = FirebaseAuth.getInstance()
+        val auth = auth()
         val task = if (signUp) auth.createUserWithEmailAndPassword(address, password)
         else auth.signInWithEmailAndPassword(address, password)
         task.addOnCompleteListener { done ->
@@ -134,8 +162,8 @@ private fun EmailAuthScreen(
                 busy = false
                 message = authError(done.exception)
             } else if (!signUp && user.isEmailVerified) {
-                createUserProfile(result)
-                saveAccount(context, user, null)
+                busy = false
+                enter(result, user, null, null)
             } else {
                 // Not verified yet: stay on this screen until the email link is tapped.
                 // The app only counts you as logged in once saveAccount runs.
@@ -169,14 +197,15 @@ private fun EmailAuthScreen(
     pending?.let { result ->
         VerifyEmailDialog(
             result,
+            auth(),
             onVerified = { user ->
                 pending = null
-                createUserProfile(result, user.displayName?.takeIf { it.isNotBlank() } ?: name.trim().ifEmpty { null })
-                saveAccount(context, user, name.trim().takeIf { signUp })
+                enter(result, user, user.displayName?.takeIf { it.isNotBlank() } ?: name.trim().ifEmpty { null },
+                    name.trim().takeIf { signUp })
             },
             onCancel = {
                 pending = null
-                FirebaseAuth.getInstance().signOut()
+                auth().signOut()
             }
         )
     }
@@ -219,7 +248,7 @@ private fun EmailAuthScreen(
                 colors = ButtonDefaults.buttonColors(green, Color.Black)
             ) { Text(if (busy) "Please wait..." else if (signUp) "Sign up" else "Log in", fontWeight = FontWeight.Bold) }
 
-            TextButton(onClick = onGuest, Modifier.align(Alignment.CenterHorizontally), enabled = !busy) {
+            if (!adding) TextButton(onClick = onGuest, Modifier.align(Alignment.CenterHorizontally), enabled = !busy) {
                 Text("Continue as guest", color = Color.White)
             }
             TextButton(onClick = onSwitch, Modifier.align(Alignment.CenterHorizontally), enabled = !busy) {
@@ -231,7 +260,12 @@ private fun EmailAuthScreen(
 
 /** "Check your email" box. It notices by itself when the link has been tapped. */
 @Composable
-private fun VerifyEmailDialog(result: AuthResult, onVerified: (FirebaseUser) -> Unit, onCancel: () -> Unit) {
+private fun VerifyEmailDialog(
+    result: AuthResult,
+    auth: FirebaseAuth,
+    onVerified: (FirebaseUser) -> Unit,
+    onCancel: () -> Unit
+) {
     val context = LocalContext.current.applicationContext
     val user = result.user ?: return
     var note by remember { mutableStateOf("") }
@@ -241,7 +275,7 @@ private fun VerifyEmailDialog(result: AuthResult, onVerified: (FirebaseUser) -> 
 
     suspend fun check(): Boolean {
         if (done || !succeeded(user.reload())) return false
-        val fresh = FirebaseAuth.getInstance().currentUser ?: return false
+        val fresh = auth.currentUser ?: return false
         if (!fresh.isEmailVerified || done) return false
         done = true
         // A new token, so the database also sees the email as verified

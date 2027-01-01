@@ -1,5 +1,10 @@
 package com.example.mymusic
 
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.MainScope
+import kotlinx.coroutines.Job
+import android.widget.Toast
+import android.content.SharedPreferences
 import android.content.Context
 import android.net.Uri
 import com.google.firebase.auth.FirebaseAuth
@@ -81,9 +86,74 @@ fun logDownload(context: Context, song: SongItem) {
 
 /** Android can restore settings after a reinstall, so a fresh install switches syncing off again. */
 fun resetDownloadSyncOnNewInstall(context: Context) {
+    watchDownloadSync(context.applicationContext)
     // Files in this folder are never backed up
     val marker = java.io.File(context.noBackupFilesDir, "installed")
-    if (marker.exists()) return
-    settingsPrefs(context).edit().remove(SYNC_DOWNLOADS).apply()
-    runCatching { marker.createNewFile() }
+    if (!marker.exists()) {
+        settingsPrefs(context).edit().remove(SYNC_DOWNLOADS).apply()
+        runCatching { marker.createNewFile() }
+    }
+    // Catches up on anything missed earlier, for example while offline
+    if (settingsPrefs(context).getBoolean(SYNC_DOWNLOADS, false)) uploadExistingDownloads(context, announce = false)
+}
+
+private val syncScope = MainScope()
+private var syncListener: SharedPreferences.OnSharedPreferenceChangeListener? = null
+private var syncJob: Job? = null
+
+/** Runs the upload the moment the sync switch is turned on. */
+private fun watchDownloadSync(context: Context) {
+    val prefs = settingsPrefs(context)
+    syncListener?.let { prefs.unregisterOnSharedPreferenceChangeListener(it) }
+    val listener = SharedPreferences.OnSharedPreferenceChangeListener { changed, key ->
+        if (key == SYNC_DOWNLOADS && changed.getBoolean(key, false)) uploadExistingDownloads(context, announce = true)
+    }
+    // Kept in a property, or Android would drop the listener
+    syncListener = listener
+    prefs.registerOnSharedPreferenceChangeListener(listener)
+}
+
+/** Sends the songs saved on this phone that the account doesn't have yet. */
+private fun uploadExistingDownloads(context: Context, announce: Boolean) {
+    val uid = FirebaseAuth.getInstance().currentUser?.uid ?: return
+    syncJob?.cancel()
+    syncJob = syncScope.launch {
+        fun tell(text: String) {
+            if (announce) Toast.makeText(context, text, Toast.LENGTH_LONG).show()
+        }
+        val onPhone = LibraryStore(context).songs("downloads")
+            .filter { Downloads.file(context, it.url).exists() }
+        if (onPhone.isEmpty()) {
+            tell("No downloaded songs to save yet.")
+            return@launch
+        }
+        // If the account can't be read (offline), send them all; Firebase uploads once it can
+        val saved = cloudDownloads(context)?.map { cloudKey(context, it.url) }?.toSet().orEmpty()
+        if (!settingsPrefs(context).getBoolean(SYNC_DOWNLOADS, false)) return@launch
+        val missing = onPhone.associateBy { cloudKey(context, it.url) }.filterKeys { it !in saved }
+        if (missing.isEmpty()) {
+            tell("Your downloads are already saved to your account.")
+            return@launch
+        }
+        // They're on the phone again, so forget that they were once deleted
+        val removed = removedSongs(context).edit()
+        missing.values.forEach { removed.remove(it.url) }
+        removed.apply()
+        val entries: Map<String, Any> = missing.mapValues { (key, song) ->
+            mapOf(
+                "title" to song.title,
+                "artist" to song.artist,
+                "videoId" to (Uri.parse(song.url).getQueryParameter("v") ?: key),
+                "timestamp" to ServerValue.TIMESTAMP
+            )
+        }
+        tell("Saving ${missing.size} downloaded songs...")
+        // One write for the whole list, even with hundreds of songs
+        cloudFolder(uid).updateChildren(entries).addOnCompleteListener {
+            tell(
+                if (it.isSuccessful) "Saved ${missing.size} downloaded songs to your account."
+                else "Couldn't save your downloads. They'll be tried again next time."
+            )
+        }
+    }
 }

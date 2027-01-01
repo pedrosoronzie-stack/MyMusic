@@ -328,7 +328,7 @@ fun SettingsPage(
         row("About", "App", "Version", "FreeFy $version")
         row("About", "App", "Check for updates", "From GitHub", onClick = { onOpen("update") })
         row("About", "App", "Check for updates on launch", "Tell me when there's a new version", "autoUpdate")
-        row("About", "App", "Auto-update after 24 hours",
+        row("About", "App", "Auto-update after 1 hour",
             "Downloads a waiting update, then asks you to install it", "autoInstall")
     }
     val typed = query

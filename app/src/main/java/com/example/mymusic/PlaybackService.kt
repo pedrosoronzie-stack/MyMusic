@@ -1,5 +1,6 @@
 package com.example.mymusic
 
+import androidx.media3.common.ForwardingPlayer
 import android.content.Intent
 import android.content.Context
 import android.media.audiofx.Equalizer
@@ -25,6 +26,49 @@ import androidx.media3.session.MediaSessionService
 class PlaybackService : MediaSessionService() {
 
     private var mediaSession: MediaSession? = null
+
+    // Fade on pause and resume. pauseAt is -1 unless the user paused.
+    private val pauseHandler = Handler(Looper.getMainLooper())
+    private var pendingPause: Runnable? = null
+    private var pauseAt = -1L
+    private var resumeAt = -10_000L
+
+    private fun pauseFade(now: Long): Float =
+        if (pauseAt >= 0) (1f - (now - pauseAt) / 350f).coerceIn(0f, 1f)
+        else ((now - resumeAt) / 250f).coerceIn(0f, 1f)
+
+    /** What the app, notification and earbuds control: the real player, but pausing fades first. */
+    private inner class FadingPlayer(private val real: ExoPlayer) : ForwardingPlayer(real) {
+        override fun pause() {
+            pendingPause?.let { pauseHandler.removeCallbacks(it) }
+            if (!real.isPlaying) {
+                real.pause()
+                return
+            }
+            pauseAt = SystemClock.elapsedRealtime()
+            pendingPause = Runnable { real.pause() }.also { pauseHandler.postDelayed(it, 350) }
+        }
+
+        override fun play() {
+            resume()
+            real.play()
+        }
+
+        override fun setPlayWhenReady(playWhenReady: Boolean) {
+            if (playWhenReady) play() else pause()
+        }
+
+        private fun resume() {
+            pendingPause?.let { pauseHandler.removeCallbacks(it) }
+            if (pauseAt < 0) return
+            val now = SystemClock.elapsedRealtime()
+            // Carry on from wherever the fade-out had reached
+            val level = if (real.playWhenReady) pauseFade(now) else 0f
+            pauseAt = -1
+            resumeAt = now - (level * 250).toLong()
+            real.volume *= level
+        }
+    }
     private var ticker: Runnable? = null
     private var players = emptyList<ExoPlayer>()
 
@@ -219,7 +263,7 @@ class PlaybackService : MediaSessionService() {
                 if (startedAt >= 0) {
                     val t = ((now - startedAt) / length.toFloat()).coerceIn(0f, 1f)
                     fade = sin(t * PI / 2).toFloat()
-                    spare.volume = volume * cos(t * PI / 2).toFloat()
+                    spare.volume = volume * cos(t * PI / 2).toFloat() * pauseFade(now)
                     if (t >= 1f) clearSpare()
                 } else {
                     if (canCross && remaining in 1000..30_000 && (spare.mediaItemCount == 0 || !spareMatches())) {
@@ -238,7 +282,7 @@ class PlaybackService : MediaSessionService() {
                         new.play()
                         active = new
                         spare = old
-                        mediaSession?.player = new
+                        mediaSession?.player = FadingPlayer(new)
                         incoming = new.currentMediaItem?.mediaId
                         length = remaining
                         startedAt = now
@@ -255,12 +299,14 @@ class PlaybackService : MediaSessionService() {
                         if (since < 1000) fade = minOf(fade, (1f - since / 150f).coerceAtLeast(0f))
                     }
                 }
-                active.volume = volume * fade
+                // Something else restarted playback after a pause: don't stay silent
+                if (pauseAt >= 0 && now - pauseAt > 500 && active.playWhenReady) pauseAt = -1
+                active.volume = volume * fade * pauseFade(now)
                 handler.postDelayed(this, 20)
             }
         }.also { handler.post(it) }
 
-        mediaSession = MediaSession.Builder(this, active).build()
+        mediaSession = MediaSession.Builder(this, FadingPlayer(active)).build()
     }
 
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? {
@@ -271,6 +317,7 @@ class PlaybackService : MediaSessionService() {
         PresenceManager.stop()
         ListenTogetherManager.instance.unbind()
         ticker?.let { Handler(Looper.getMainLooper()).removeCallbacks(it) }
+        pendingPause?.let { pauseHandler.removeCallbacks(it) }
         mediaSession?.release()
         mediaSession = null
         players.forEach { it.release() }

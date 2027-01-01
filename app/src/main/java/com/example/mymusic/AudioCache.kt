@@ -1,5 +1,6 @@
 package com.example.mymusic
 
+import kotlinx.coroutines.runInterruptible
 import android.content.Context
 import android.net.Uri
 import androidx.media3.common.util.UnstableApi
@@ -148,6 +149,26 @@ object AudioCache {
                     android.util.Log.w("FreeFy", "Couldn't get the next song ready: ${e.message}")
                 }
             }
+        }
+    }
+
+    /**
+     * Returns once [page] has enough audio to start at once (or is saved on the phone).
+     * Used to keep the old song playing until the new one is ready.
+     */
+    suspend fun ready(context: Context, page: String) {
+        val app = context.applicationContext
+        if (Downloads.file(app, page).exists()) return
+        // On data saver only the link is looked up, so no extra audio is fetched
+        if (YouTubeMusicClient.dataSaver) {
+            YouTubeMusicClient.getAudioStreamUrl(page)
+            return
+        }
+        runInterruptible(Dispatchers.IO) {
+            val start = 256_000L // a few seconds of audio
+            if (cache(app).isCached(keyFor(page), 0, start)) return@runInterruptible
+            val spec = DataSpec.Builder().setUri(page).setLength(start).build()
+            CacheWriter(cachedFactory(app).createDataSource(), spec, null, null).cache()
         }
     }
 

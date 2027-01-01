@@ -9,7 +9,7 @@ import kotlinx.coroutines.*
 import org.schabi.newpipe.extractor.ServiceList
 import org.schabi.newpipe.extractor.stream.StreamInfoItem
 
-private const val AUTO_EVERY_MS = 15 * 60_000L
+private const val AUTO_EVERY_MS = 5_000L // only stops double checks when switching quickly
 private var lastAuto = 0L
 
 /** The playlist id in any YouTube or YouTube Music link, or null. */

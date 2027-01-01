@@ -201,7 +201,7 @@ fun UpdateDialog(manual: Boolean, onDismiss: () -> Unit) {
     }
 }
 
-private const val DAY = 24 * 60 * 60 * 1000L
+private const val HOUR = 60 * 60 * 1000L
 
 // Its own file, so switching accounts doesn't reset it
 private fun updatePrefs(c: Context) = c.getSharedPreferences("updates", Context.MODE_PRIVATE)
@@ -228,7 +228,7 @@ fun LaunchUpdateCheck() {
                             since = System.currentTimeMillis()
                             prefs.edit().putLong("firstSeenUpdateAt", since).apply()
                         }
-                        if (auto && System.currentTimeMillis() - since >= DAY) {
+                        if (auto && System.currentTimeMillis() - since >= HOUR) {
                             // Ask once per version each time the app is opened
                             if (installed != found.tag) {
                                 show = false
@@ -246,7 +246,7 @@ fun LaunchUpdateCheck() {
             } catch (_: Exception) {
                 // Offline or GitHub is busy: try again later
             }
-            delay(60 * 60 * 1000L)
+            delay(HOUR)
         }
     }
     if (show) UpdateDialog(manual = false) { show = false }
@@ -377,6 +377,7 @@ fun ProfileMenu(
                     }
                     HorizontalDivider()
                     DrawerRow(Icons.Filled.Add, "Import YouTube playlists", "import")
+                    DrawerRow(Icons.Filled.SwitchAccount, "Switch account", "switch")
                     DrawerRow(Icons.Filled.Insights, "Listening stats", "Statistics")
                     DrawerRow(Icons.Filled.History, "Recents", "Recents")
                     DrawerRow(Icons.Filled.Campaign, "Your updates", "update")
@@ -432,6 +433,7 @@ fun ProfileMenu(
             if (signedIn) LaunchedEffect(Unit) { page = "import" }
             else AuthFlow(false, onImport, onGuest = back, onClose = back)
         }
+        "switch" -> SwitchAccountDialog(onImport, back)
         "update" -> UpdateDialog(manual = true, onDismiss = back)
         "Statistics" -> StatsPage(back)
         "Recents" -> RecentsPage(back) { onPlay(it); onDismiss() }

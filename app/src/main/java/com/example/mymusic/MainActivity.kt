@@ -1,5 +1,7 @@
 package com.example.mymusic
 
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withTimeoutOrNull
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.animation.core.LinearEasing
@@ -553,6 +555,23 @@ fun MusicPlayerApp() {
         playJob?.cancel()
         autoplayJob?.cancel()
         playJob = scope.launch {
+            // The current song keeps playing while the new one loads
+            if (controller.isPlaying) {
+                val notice = launch {
+                    delay(800L)
+                    Toast.makeText(context, "Loading ${song.title}...", Toast.LENGTH_SHORT).show()
+                }
+                try {
+                    // After 20 s, switch anyway so any error gets shown
+                    withTimeoutOrNull(20_000L) { AudioCache.ready(context, song.url) }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                } finally {
+                    notice.cancel()
+                }
+            }
+            ensureActive() // another song was tapped while this one was loading
             if (controller.isPlaying) {
                 PlaybackService.fadeOut()
                 delay(150L)

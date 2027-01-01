@@ -56,5 +56,7 @@ fun PerAccount(content: @Composable () -> Unit) {
         account.registerOnSharedPreferenceChangeListener(listener)
         onDispose { account.unregisterOnSharedPreferenceChangeListener(listener) }
     }
+    // Accounts already logged in are remembered for "Switch account"
+    LaunchedEffect(current) { SavedAccounts.remember(context) }
     key(current) { CloudGate(content) }
 }

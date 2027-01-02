@@ -330,7 +330,9 @@ fun ProfileMenu(
     playlists: List<UserPlaylist>,
     recent: List<SongItem>,
     onPlay: (SongItem) -> Unit,
-    onOpenPlaylist: (String) -> Unit
+    onOpenPlaylist: (String) -> Unit,
+    onPlayFrom: (SongItem, List<SongItem>) -> Unit,
+    onSavePlaylist: (UserPlaylist) -> Unit
 ) {
     val context = LocalContext.current
     var home by remember { mutableStateOf("drawer") }
@@ -378,6 +380,7 @@ fun ProfileMenu(
                     HorizontalDivider()
                     DrawerRow(Icons.Filled.Add, "Import YouTube playlists", "import")
                     DrawerRow(Icons.Filled.SwitchAccount, "Switch account", "switch")
+                    DrawerRow(Icons.Filled.People, "Friends", "friends")
                     DrawerRow(Icons.Filled.Insights, "Listening stats", "Statistics")
                     DrawerRow(Icons.Filled.History, "Recents", "Recents")
                     DrawerRow(Icons.Filled.Campaign, "Your updates", "update")
@@ -434,6 +437,8 @@ fun ProfileMenu(
             else AuthFlow(false, onImport, onGuest = back, onClose = back)
         }
         "switch" -> SwitchAccountDialog(onImport, back)
+        "friends" -> FriendsScreen(playlists, { song, queue -> onPlayFrom(song, queue); onDismiss() },
+            onSavePlaylist, back)
         "update" -> UpdateDialog(manual = true, onDismiss = back)
         "Statistics" -> StatsPage(back)
         "Recents" -> RecentsPage(back) { onPlay(it); onDismiss() }

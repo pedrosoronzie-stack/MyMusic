@@ -298,6 +298,7 @@ fun MusicPlayerApp() {
     val youtube = rememberYouTubeSync(store, playlists) { fetched ->
         playlists = applyYouTube(store, playlists, fetched, restoreDeleted = false)
     }
+    SharedPlaylistUpdater(playlists)
     PlaylistImportHost(playlists) { imported ->
         playlists = applyYouTube(store, playlists, imported, restoreDeleted = true)
     }
@@ -2422,6 +2423,8 @@ fun MusicPlayerApp() {
             playlists = playlists,
             recent = recentSongs,
             onPlay = { playSong(it, recentSongs) },
+            onPlayFrom = { song, queue -> playSong(song, queue) },
+            onSavePlaylist = { playlists = playlists + it },
             onOpenPlaylist = { id ->
                 currentTab = AppTab.LIBRARY
                 libraryFilter = LibraryFilter.PLAYLISTS
